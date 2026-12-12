@@ -12,6 +12,7 @@ def run(*args):
     subprocess.run(args, check=True)
 
 if platform == 'ios':
+    run('git', '-C', 'source', 'apply', str(Path('ios-upstream-gameplay.patch').resolve()))
     # This generic white validation icon has no private or game-derived image.
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
@@ -25,7 +26,7 @@ for name in ('customize_color.py', 'customize_gpu_color.py', 'audit_launcher.py'
 if platform == 'ios':
     run(sys.executable, 'customize_ios_pacing.py')
     p = Path('source/platform/mobile/ios/Info.plist.in')
-    p.write_text(p.read_text().replace('<string>0.2</string>', '<string>0.5</string>').replace('<string>2</string>', '<string>8</string>'))
+    p.write_text(p.read_text().replace('<string>0.2</string>', '<string>0.5</string>').replace('<string>2</string>', '<string>9</string>'))
 run(sys.executable, 'source/scripts/setup.py', '--no-build')
 if platform == 'ios': run(sys.executable, 'customize_ios_pacing.py', '--sdl')
 if platform == 'ios': run(sys.executable, 'customize_ios_rumble.py')
