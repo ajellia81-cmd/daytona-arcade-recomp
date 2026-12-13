@@ -33,3 +33,5 @@ if platform == 'ios': run(sys.executable, 'customize_ios_rumble.py')
 print('Public source prepared without ROM or private icon')
 
 # Trigger iOS build 9
+
+# Run build 9 after re-enabling Actions.
