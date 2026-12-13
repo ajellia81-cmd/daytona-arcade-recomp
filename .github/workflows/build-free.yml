@@ -93,7 +93,7 @@ jobs:
         if: always() && steps.private.outputs.available == 'true'
         env:
           DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }}
-        run: python free_crypto.py output Daytona-${{ matrix.platform }}-private.enc
+        run: python free_crypto.py output Daytona-${{ matrix.platform }}-private.enc build9-delivery.pub
       - uses: actions/upload-artifact@v4
         if: always() && steps.private.outputs.available == 'true'
         with:

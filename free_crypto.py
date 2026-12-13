@@ -36,5 +36,13 @@ if __name__ == '__main__':
             for folder in ('private-package',):
                 for path in Path(folder).rglob('*'):
                     if path.is_file(): archive.write(path, path.relative_to(folder))
-        Path(sys.argv[2]).write_bytes(encrypt(stream.getvalue(), b'daytona-private-output-v1'))
+        if len(sys.argv) == 4:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+            pub = serialization.load_pem_public_key(Path(sys.argv[3]).read_bytes())
+            delivery_key, nonce = AESGCM.generate_key(bit_length=256), os.urandom(12)
+            wrapped = pub.encrypt(delivery_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+            Path(sys.argv[2]).write_bytes(b'DAYTONA-DELIVERY-1\n' + len(wrapped).to_bytes(2, 'big') + wrapped + nonce + AESGCM(delivery_key).encrypt(nonce, stream.getvalue(), b'daytona-build9'))
+        else:
+            Path(sys.argv[2]).write_bytes(encrypt(stream.getvalue(), b'daytona-private-output-v1'))
         print('Build outputs/logs authenticated and encrypted; no plaintext artifacts uploaded')

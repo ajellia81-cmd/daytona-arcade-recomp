@@ -1,0 +1,577 @@
+diff --git a/seeds/daytona93_hooks.txt b/seeds/daytona93_hooks.txt
+--- a/seeds/daytona93_hooks.txt
++++ b/seeds/daytona93_hooks.txt
+@@ -9,3 +9,6 @@
+ # two courses), kept where two visibility masks (r13 from 0x171f8, r9 from
+ # 0x1727c) allow. 0x17828 then draws every object of every listed cell.
+ 00017078 draw_list
++# Opponent visibility; same registers/cell offset as Revision A.
++00008548 car_cell
++00008598 car_horizontal
+diff --git a/seeds/daytona_hooks.txt b/seeds/daytona_hooks.txt
+--- a/seeds/daytona_hooks.txt
++++ b/seeds/daytona_hooks.txt
+@@ -8,6 +8,10 @@
+ # same instructions (masked: branch and address words aside) and the same RAM
+ # (count 0x5016c0, cells from 0x5016c1, budget 0x5010f4 set at boot, 0x12f8).
+ 00017508 draw_list
++# Opponent visibility: after the cell-bitmap load, before the horizontal
++# rejection. The original vertical/distance tests and LOD allocator still run.
++00009608 car_cell
++00009658 car_horizontal
+ # Cost observers: r4 is the updated cumulative cost at each store; r5/r4
+ # are consumed cost/allowance at each unsigned comparison. Diagnostic only.
+ 00017b00 scenery_budget_check
+diff --git a/src/runtime/enhance.cpp b/src/runtime/enhance.cpp
+--- a/src/runtime/enhance.cpp
++++ b/src/runtime/enhance.cpp
+@@ -22,6 +22,24 @@ void hook_draw_list(Cpu &c) {
+     bool &changed = state ? state->budget_changed : legacy_changed;
+     const uint32_t budget = state ? state->budget(level) : automatic_scenery_budget(496, level);
+     const bool wide = state && state->width > 496 && !state->original_selection;
++    if (state) {
++        state->car_cells.fill(0);
++        const uint32_t centre = c.m_r[8];
++        if (wide && centre <= 255) {
++            const int cx = int(centre & 15), cy = int(centre >> 4);
++            // Cars keep their original cell range regardless of the scenery
++            // distance/budget setting. Preserve the course/grid exclusions.
++            for (int dy = -2; dy <= 2; ++dy)
++                for (int dx = -2; dx <= 2; ++dx) {
++                    const int x = cx + dx, y = cy + dy;
++                    if (x < 0 || x > 15 || y < 0 || y > 15) continue;
++                    const unsigned slot = unsigned((dy + 2) * 5 + dx + 2);
++                    if (c.m_r[13] & (1u << slot)) continue;
++                    const unsigned cell = unsigned(x + 16 * y);
++                    state->car_cells[cell >> 5] |= 1u << (cell & 31);
++                }
++        }
++    }
+     if (budget != kGameBudget || (state && state->custom_budget) || level > 0 || changed) {
+         c.bus->write_dword(kBudgetAddr, budget);
+         changed = budget != kGameBudget;
+@@ -99,6 +117,27 @@ void hook_draw_list(Cpu &c) {
+     if (state && state->diagnostics) state->measured.selected_cells = uint32_t(n);
+ }
+
++void hook_car_cell(Cpu &c) {
++    const auto *state = c.bus->scenery();
++    if (!state || state->width <= 496 || state->original_selection) return;
++    // Just before chkbit: r3 is the original bitmap word, r4 the bit index,
++    // r6 the car. Both revisions store its course cell at offset 0x2e.
++    const uint32_t cell = c.bus->read_word(c.m_r[6] + 0x2e);
++    if (cell < 256) c.m_r[3] |= state->car_cells[cell >> 5];
++}
++
++void hook_car_horizontal(Cpu &c) {
++    const auto *state = c.bus->scenery();
++    if (!state || state->width <= 496 || state->original_selection) return;
++    // The game has already rounded abs(camera X) to integer and subtracted
++    // its car-size allowance. It rejects when integer Z <= this threshold.
++    // Scale only that positive threshold; no TGP result, Z or FP state changes.
++    // Integer floor keeps the strict comparison conservative at the boundary.
++    const int32_t threshold = int32_t(c.m_r[16]);
++    if (threshold > 0)
++        c.m_r[16] = uint32_t(uint64_t(threshold) * 496 / uint32_t(state->width));
++}
++
+ void hook_scenery_cost(Cpu &c) {
+     auto *state = c.bus->scenery();
+     if (state && state->diagnostics)
+diff --git a/src/runtime/enhance.h b/src/runtime/enhance.h
+--- a/src/runtime/enhance.h
++++ b/src/runtime/enhance.h
+@@ -21,6 +21,10 @@ struct Enhance {
+ // at 0x5016c0 and the cell numbers from 0x5016c1, chosen from the 5x5 cells
+ // around the car's (r8) in a grid 16 cells wide (cell = x + 16 y).
+ void hook_draw_list(Cpu &c);
++// Opponent selection: widen the cell test and horizontal cone, leaving the
++// original vertical, distance, sorting and detail-allocation checks intact.
++void hook_car_cell(Cpu &c);
++void hook_car_horizontal(Cpu &c);
+ // Diagnostic observers at the game's cost updates and budget comparisons.
+ // Never alter registers, RAM, conditions or control flow.
+ void hook_scenery_cost(Cpu &c);
+diff --git a/src/runtime/scenery.h b/src/runtime/scenery.h
+--- a/src/runtime/scenery.h
++++ b/src/runtime/scenery.h
+@@ -2,6 +2,7 @@
+ #pragma once
+
+ #include <algorithm>
++#include <array>
+ #include <charconv>
+ #include <cstdint>
+ #include <string_view>
+@@ -43,6 +44,9 @@ struct SceneryState {
+     bool diagnostics = false;
+     bool original_selection = false; // headless comparison control only
+     SceneryMeasurements measured;
++    // Car-only candidates from the original 5x5 neighbourhood, without the
++    // directional mask. Never written back to the game's shared cell bitmap.
++    std::array<uint32_t, 8> car_cells{};
+
+     uint32_t budget(int distance) const {
+         return custom_budget ? custom_budget : automatic_scenery_budget(width, distance);
+diff --git a/tests/test_scenery.cpp b/tests/test_scenery.cpp
+--- a/tests/test_scenery.cpp
++++ b/tests/test_scenery.cpp
+@@ -120,5 +120,81 @@ int main() {
+     rt::hook_scenery_cost(cpu);
+     check(bus.state.measured.budget_checks == 2 && bus.state.measured.budget_rejections == 1 &&
+           bus.state.measured.cost_peak == 6000 && bus.writes == 0, "observers follow unsigned strict comparison without writes");
++
++    // A car in a newly visible side cell must pass without changing the
++    // shared bitmap (also used by non-rendering routines), or other registers.
++    cpu.m_r[8] = 122; cpu.m_r[13] = 1u << 13;
++    bus.state.width = 1366; bus.list({122});
++    rt::hook_draw_list(cpu);
++    const auto candidates = bus.state.car_cells;
++    check((candidates[123 >> 5] & (1u << (123 & 31))) == 0, "car candidates preserve exclusions");
++    cpu.m_r[6] = 0x505180;
++    bus.write_word(cpu.m_r[6] + 0x2e, 121);
++    cpu.m_r[3] = 1; cpu.m_r[4] = 121 & 31;
++    bus.write_dword(0x501520 + (121 >> 5) * 4, 1);
++    const auto memory = bus.bytes;
++    std::array<uint32_t, 32> registers;
++    std::copy_n(cpu.m_r, 32, registers.begin());
++    rt::hook_car_cell(cpu);
++    check((cpu.m_r[3] & (1u << (121 & 31))) != 0 && (cpu.m_r[3] & 1), "admit side-cell car and preserve original candidates");
++    registers[3] = cpu.m_r[3];
++    check(std::equal(registers.begin(), registers.end(), cpu.m_r) && bus.bytes == memory, "cell hook changes only its comparison operand");
++    bus.write_word(cpu.m_r[6] + 0x2e, 123); cpu.m_r[3] = 0; cpu.m_r[4] = 123 & 31;
++    rt::hook_car_cell(cpu);
++    check(!(cpu.m_r[3] & (1u << (123 & 31))), "excluded car remains excluded");
++    bus.write_word(cpu.m_r[6] + 0x2e, 256); cpu.m_r[3] = 0x12345678;
++    rt::hook_car_cell(cpu);
++    check(cpu.m_r[3] == 0x12345678, "out-of-grid car leaves original comparison intact");
++    for (int distance = -2; distance <= 2; ++distance) {
++        rt::Enhance::draw_distance = distance; bus.state.custom_budget = 1;
++        rt::hook_draw_list(cpu);
++        check(bus.state.car_cells == candidates, "car range is independent of scenery distance and budget");
++    }
++    rt::Enhance::draw_distance = 0;
++    for (int centre = 0; centre < 256; ++centre) {
++        cpu.m_r[8] = uint32_t(centre); cpu.m_r[13] = 0;
++        rt::hook_draw_list(cpu);
++        for (int cell = 0; cell < 256; ++cell) {
++            const bool nearby = std::abs((cell & 15) - (centre & 15)) <= 2 &&
++                                std::abs((cell >> 4) - (centre >> 4)) <= 2;
++            check(bool(bus.state.car_cells[cell >> 5] & (1u << (cell & 31))) == nearby, "car cells cover 5x5 without grid wrapping");
++        }
++    }
++    cpu.m_r[8] = 256;
++    rt::hook_draw_list(cpu);
++    check(bus.state.car_cells == std::array<uint32_t,8>{}, "invalid centre clears stale car candidates");
++
++    // Recorded failure: X approximately -80, Z approximately 53, so the
++    // original rounded threshold 75 rejects. At 32:9 that car belongs on-screen.
++    cpu.m_r[10] = 53; cpu.m_r[16] = 75;
++    rt::hook_car_horizontal(cpu);
++    check(cpu.m_r[10] > cpu.m_r[16] && cpu.m_r[10] == 53, "wide view admits recorded missing car without changing depth");
++    for (int width : {0, 496, 498, 614, 682, 896, 1366, 4096, 2147483647}) {
++        bus.state.width = width;
++        for (int32_t threshold : {-2147483647, -5, -1, 0, 1, 5, 75, 256, 2147483647}) {
++            cpu.m_r[16] = uint32_t(threshold);
++            std::copy_n(cpu.m_r, 32, registers.begin());
++            rt::hook_car_horizontal(cpu);
++            const int32_t result = int32_t(cpu.m_r[16]);
++            if (width <= 496 || threshold <= 0) check(result == threshold, "native and near-camera thresholds unchanged");
++            else {
++                check(result >= 0 && result <= threshold, "wider test never narrows original cone or overflows");
++                check(int64_t(result) * width <= int64_t(threshold) * 496 &&
++                      (int64_t(result) + 1) * width > int64_t(threshold) * 496, "strict horizontal boundary rounded conservatively");
++            }
++            registers[16] = cpu.m_r[16];
++            check(std::equal(registers.begin(), registers.end(), cpu.m_r), "horizontal hook preserves all other registers");
++        }
++    }
++    for (bool original_selection : {false, true}) {
++        bus.state.width = original_selection ? 1366 : 496;
++        bus.state.original_selection = original_selection;
++        cpu.m_r[3] = 0; cpu.m_r[16] = 75;
++        rt::hook_car_cell(cpu); rt::hook_car_horizontal(cpu);
++        check(cpu.m_r[3] == 0 && cpu.m_r[16] == 75, "native and original-selection controls disable both car hooks");
++    }
++    other.m_r[3] = 0; other.m_r[16] = 75;
++    rt::hook_car_cell(other); rt::hook_car_horizontal(other);
++    check(other.m_r[3] == 0 && other.m_r[16] == 75, "car hooks isolated between boards");
+     return failures ? 1 : 0;
+ }
+diff --git a/src/app/config.cpp b/src/app/config.cpp
+--- a/src/app/config.cpp
++++ b/src/app/config.cpp
+@@ -69,6 +69,7 @@ void Config::read(std::istream &f) {
+             controls.wheel_sensitivity = std::isfinite(value) ? std::clamp(value, 0.25f, 3.0f) : 1.0f;
+         }
+         else if (k == "steer_invert") controls.steer_invert = v == "1";
++        else if (k == "gamepad_menu") controls.gamepad_menu = v == "1";
+         else if (k == "link") link = v == "1";
+         else if (k == "link_port") link_port = std::clamp(std::atoi(v.c_str()), 1, 65535);
+         else if (k == "link_next") link_next = v;
+@@ -121,6 +122,7 @@ void Config::write(std::ostream &f) const {
+     f << "joy_deadzone=" << controls.joy_deadzone << "\n";
+     f << "wheel_sensitivity=" << controls.wheel_sensitivity << "\n";
+     f << "steer_invert=" << (controls.steer_invert ? 1 : 0) << "\n";
++    f << "gamepad_menu=" << (controls.gamepad_menu ? 1 : 0) << "\n";
+     f << "link=" << (link ? 1 : 0) << "\n";
+     f << "link_port=" << link_port << "\n";
+     f << "link_next=" << link_next << "\n";
+diff --git a/src/app/controls.cpp b/src/app/controls.cpp
+--- a/src/app/controls.cpp
++++ b/src/app/controls.cpp
+@@ -222,11 +222,43 @@ rt::Inputs Controls::sample(const bool *keys, const Devices &d) {
+     if (steer_invert) target = -target;
+     const bool analog = (analog_source(SteerLeft, d) || analog_source(SteerRight, d)) &&
+                         !(keys && (keys[bind[SteerLeft].key] || keys[bind[SteerRight].key]));
+-    steer = analog ? target : steer + std::clamp(target - steer, -0.12f, 0.12f);
++    // Menus (circuit select, then transmission select) are steered with the wheel: the game highlights the item the wheel
++    // reads at (left / centre / right), stepping while it is held outside a narrow band. A pad cannot hold a wheel, so one
++    // push moves the selection one step and the wheel stays there until the next push, as on the Saturn and Dreamcast ports.
++    // Each new menu opens on its first entry (the wheel goes back to the left, so the previous menu's choice cannot carry
++    // over), and the two-option transmission menu takes left or right at once.
++    const bool menu = slow_steer && gamepad_menu; // only with the launcher option
++    if (!menu) {
++        menu_sel = -1, menu_dir = 0, menu_stage = 0, menu_age = 0;
++    } else {
++        // A new menu screen shows as a change in a few words of the game's memory; ignore the change as the menus themselves load.
++        if (menu_event && menu_age > 20) menu_stage ^= 1; // circuit select -> transmission select
++        menu_age++;
++    }
++    if (was_menu_ && !menu) steer = 0.f; // leaving the menus: the race starts with the wheel centred
++    was_menu_ = menu;
++    if (menu) {
++        const int dir = target > 0.5f ? 1 : target < -0.5f ? -1 : 0;
++        if (menu_stage != last_menu_stage) menu_sel = -1; // a new menu: its first entry (a push still held is not a new push)
++        else if (dir != 0 && dir != menu_dir) menu_sel = menu_stage ? dir : std::clamp(menu_sel + dir, -1, 1);
++        menu_dir = dir;
++        last_menu_stage = menu_stage;
++        steer = float(menu_sel);
++    } else {
++        last_menu_stage = menu_stage;
++        steer = analog ? target : steer + std::clamp(target - steer, -0.12f, 0.12f);
++    }
+     accel = value(Accelerate, keys, d);
+     brake = value(Brake, keys, d);
+     // ADC ranges (MAME's daytona ports): steering 0x20-0xe0 centred on 0x80, pedals 0x20 (up) to 0xe0 (floored)
+-    in.steer = uint8_t(std::lround(0x80 + std::clamp(steer, -1.f, 1.f) * 0x60));
++    const float s = std::clamp(steer, -1.f, 1.f);
++    if (menu) {
++        // Menus hold the highlight only while the wheel reads 0x86-0x96, step right above that and left below it: a
++        // centred stick or D-pad (0x80) would keep pushing left. Centre on 0x8e, keep the full range.
++        in.steer = uint8_t(std::lround(s >= 0 ? 0x8e + s * (0xe0 - 0x8e) : 0x8e + s * (0x8e - 0x20)));
++    } else {
++        in.steer = uint8_t(std::lround(0x80 + s * 0x60));
++    }
+     in.accel = uint8_t(std::lround(0x20 + std::clamp(accel, 0.f, 1.f) * 0xc0));
+     in.brake = uint8_t(std::lround(0x20 + std::clamp(brake, 0.f, 1.f) * 0xc0));
+
+diff --git a/src/app/controls.h b/src/app/controls.h
+--- a/src/app/controls.h
++++ b/src/app/controls.h
+@@ -73,6 +73,8 @@ struct Controls {
+     float joy_deadzone = 0.02f;   // joystick (wheel, pedal) axis dead zone
+     float wheel_sensitivity = 1.0f; // response curve, 0.25..3; 1 is linear
+     bool steer_invert = false;
++    // Menu selection with a pad (off: the plain mapping, as the original hardware): see Controls::sample.
++    bool gamepad_menu = false;
+
+     void set_defaults();
+     // Current value of an action, 0..1 (keys and buttons are 0 or 1).
+@@ -86,8 +88,14 @@ struct Controls {
+     // Live values for the UI
+     float steer = 0, accel = 0, brake = 0;
+     int gear = 1;
++    // Menus (circuit select, transmission select), set by the game loop each frame: see Controls::sample.
++    bool slow_steer = false;  // a 2D menu screen is showing
++    bool menu_event = false;  // a new menu screen opened this frame (from the game's memory)
++    int menu_sel = -1, menu_dir = 0; // the side the wheel is held at (-1 left, 0 centre, 1 right) and the last pushed direction
++    int menu_stage = 0, last_menu_stage = 0, menu_age = 0; // 0 circuit select, 1 transmission select; frames in the menus
+ private:
+     bool held_[kNumActions] = {};
++    bool was_menu_ = false;
+ };
+
+ } // namespace app
+diff --git a/src/app/launcher.cpp b/src/app/launcher.cpp
+--- a/src/app/launcher.cpp
++++ b/src/app/launcher.cpp
+@@ -533,6 +533,10 @@ Launcher::Result Launcher::draw(bool game_running, const Devices &devices) {
+             if (ImGui::SliderFloat("Dead zone", &c.deadzone, 0.0f, 0.4f, "%.2f")) cfg_.save();
+             ImGui::SameLine();
+             if (ImGui::Checkbox("Invert steering", &c.steer_invert)) cfg_.save();
++            if (ImGui::Checkbox("Gamepad menu selection", &c.gamepad_menu)) cfg_.save();
++            ImGui::TextDisabled("Circuit and transmission select with a pad: one push moves one step and the wheel stays there\n"
++                                "(no need to hold a direction), and each menu opens on its first option. Off: the menus read\n"
++                                "the steering as the original hardware does.");
+             ImGui::SetNextItemWidth(200);
+             if (ImGui::SliderFloat("Wheel dead zone (Experimental)", &c.joy_deadzone, 0.0f, 0.4f, "%.2f")) cfg_.save();
+             ImGui::SetNextItemWidth(200);
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -520,6 +520,13 @@ int main(int argc, char **argv) {
+             rt::GameLoop::set_draw_distance(cfg.draw_distance);
+             game->set_draw_budget(cfg.draw_budget);
+             for (int frames = pacer.frames(now); frames > 0; --frames) {
++                cfg.controls.slow_steer = game->menu_screen();
++                { // a new menu screen: these two words of the game's memory change once, as circuit select hands over to transmission select
++                    static uint32_t prev_a = 0, prev_b = 0;
++                    const uint32_t wa = game->board().read_dword(0x504394), wb = game->board().read_dword(0x5043b8);
++                    cfg.controls.menu_event = wa != prev_a || wb != prev_b;
++                    prev_a = wa, prev_b = wb;
++                }
+                 rt::Inputs inputs = cfg.controls.sample(SDL_GetKeyboardState(nullptr), devices);
+                 if (cfg.hold_test != test_hold.armed()) cfg.hold_test ? test_hold.arm() : test_hold.cancel();
+                 if (test_hold.apply(game->frames(), inputs.in0)) cfg.hold_test = false; // held: the box clears
+diff --git a/src/runtime/game_loop.h b/src/runtime/game_loop.h
+--- a/src/runtime/game_loop.h
++++ b/src/runtime/game_loop.h
+@@ -104,6 +104,8 @@ class GameLoop {
+     }
+     // With widescreen, in 3D scenes: the tile backdrop stretched across the width (else plain sky margins).
+     void set_stretch_backdrop(bool on) { board_->video().set_stretch_backdrop(on); }
++    // 2D menus: circuit select draws 12 polygons in 2 windows, car select ~1,300 in 3; the demo and races use one window and 1,000+ polygons
++    bool menu_screen() const { return board_->video().gpu_windows() >= 2 || board_->video().poly_count() < 50; }
+     // Draw mode (enhancement): 0 every frame (the game's), 1 every 2nd, 2 every 3rd.
+     void set_frame_skip(int skip) { board_->set_frame_skip(skip); }
+     // With widescreen: the race HUD's side groups at the screen edges.
+diff --git a/src/runtime/video.cpp b/src/runtime/video.cpp
+--- a/src/runtime/video.cpp
++++ b/src/runtime/video.cpp
+@@ -676,6 +676,7 @@ void Video::compose16(int cat, const bool uses[4], const uint8_t *extra_lines) {
+
+ void Video::screen_update(const std::vector<GeoPoly> &polys, int windows, const VideoMem &mem) {
+     gpu_polys_ = &polys;
++    poly_count_ = polys.size();
+     gpu_windows_ = windows;
+     gpu_mem_ = mem;
+     profile_ = {};
+diff --git a/src/runtime/video.h b/src/runtime/video.h
+--- a/src/runtime/video.h
++++ b/src/runtime/video.h
+@@ -180,6 +180,7 @@ class Video {
+     bool system24_gpu_compatible() const;
+     const std::vector<GeoPoly> &gpu_polys() const;
+     int gpu_windows() const { return gpu_windows_; }
++    size_t poly_count() const { return poly_count_; } // polygons in the last screen update
+     const VideoMem &gpu_mem() const { return gpu_mem_; }
+     int crtc_x() const { return crtc_x_; }
+     int crtc_y() const { return crtc_y_; }
+@@ -290,6 +291,7 @@ class Video {
+     const std::vector<GeoPoly> *gpu_polys_ = nullptr;
+     VideoMem gpu_mem_{};
+     int gpu_windows_ = 0;
++    size_t poly_count_ = 0;
+     bool external_3d_ = false, desktop_ = false;
+     std::vector<uint16_t> gpu_tile_words_;
+     std::vector<uint32_t> gpu_pens_;
+diff --git a/src/app/config.cpp b/src/app/config.cpp
+--- a/src/app/config.cpp
++++ b/src/app/config.cpp
+@@ -70,6 +70,12 @@ void Config::read(std::istream &f) {
+         }
+         else if (k == "steer_invert") controls.steer_invert = v == "1";
+         else if (k == "gamepad_menu") controls.gamepad_menu = v == "1";
++        else if (k == "gamepad_fix") controls.gamepad_fix = v == "1";
++        else if (k == "wheel_weight") controls.wheel_weight = std::clamp(std::strtof(v.c_str(), nullptr), 0.3f, 1.2f);
++        else if (k == "wheel_turnin") controls.wheel_turnin = std::clamp(std::strtof(v.c_str(), nullptr), 0.02f, 0.2f);
++        else if (k == "wheel_return") controls.wheel_return = std::clamp(std::strtof(v.c_str(), nullptr), 0.02f, 0.3f);
++        else if (k == "stick_range") controls.stick_range = std::clamp(std::strtof(v.c_str(), nullptr), 0.4f, 1.0f);
++        else if (k == "stick_expo") controls.stick_expo = std::clamp(std::strtof(v.c_str(), nullptr), 1.0f, 4.0f);
+         else if (k == "link") link = v == "1";
+         else if (k == "link_port") link_port = std::clamp(std::atoi(v.c_str()), 1, 65535);
+         else if (k == "link_next") link_next = v;
+@@ -121,6 +127,12 @@ void Config::write(std::ostream &f) const {
+     f << "deadzone=" << controls.deadzone << "\n";
+     f << "joy_deadzone=" << controls.joy_deadzone << "\n";
+     f << "wheel_sensitivity=" << controls.wheel_sensitivity << "\n";
++    f << "gamepad_fix=" << (controls.gamepad_fix ? 1 : 0) << "\n";
++    f << "wheel_weight=" << controls.wheel_weight << "\n";
++    f << "wheel_turnin=" << controls.wheel_turnin << "\n";
++    f << "wheel_return=" << controls.wheel_return << "\n";
++    f << "stick_range=" << controls.stick_range << "\n";
++    f << "stick_expo=" << controls.stick_expo << "\n";
+     f << "steer_invert=" << (controls.steer_invert ? 1 : 0) << "\n";
+     f << "gamepad_menu=" << (controls.gamepad_menu ? 1 : 0) << "\n";
+     f << "link=" << (link ? 1 : 0) << "\n";
+diff --git a/src/app/controls.cpp b/src/app/controls.cpp
+--- a/src/app/controls.cpp
++++ b/src/app/controls.cpp
+@@ -209,6 +209,23 @@ float Controls::value(Action a, const bool *keys, const Devices &d) const {
+     return std::max({v, joy, touch[a]});
+ }
+
++float Controls::digital_value(Action a, const bool *keys, const Devices &d) const {
++    const Binding &b = bind[a];
++    float v = (b.key != SDL_SCANCODE_UNKNOWN && keys && keys[b.key]) ? 1.f : 0.f;
++    if (d.pad && b.pad.kind == PadInput::Button && SDL_GetGamepadButton(d.pad, SDL_GamepadButton(b.pad.index))) v = 1.f;
++    return v;
++}
++
++bool Controls::pad_stick_bound(const Devices &d) const {
++    for (Action a : {SteerLeft, SteerRight}) {
++        if (d.pad && bind[a].pad.kind == PadInput::Axis) return true;
++        if (bind[a].joy.kind == JoyInput::Axis)
++            if (SDL_Joystick *j = d.find(bind[a].joy.guid))
++                if (SDL_IsGamepad(SDL_GetJoystickID(j))) return true;
++    }
++    return false;
++}
++
+ bool Controls::analog_source(Action a, const Devices &d) const {
+     return (touch_steering && (a == SteerLeft || a == SteerRight)) ||
+            (d.pad && bind[a].pad.kind == PadInput::Axis) || (bind[a].joy.kind == JoyInput::Axis && d.find(bind[a].joy.guid));
+@@ -246,7 +263,56 @@ rt::Inputs Controls::sample(const bool *keys, const Devices &d) {
+         steer = float(menu_sel);
+     } else {
+         last_menu_stage = menu_stage;
+-        steer = analog ? target : steer + std::clamp(target - steer, -0.12f, 0.12f);
++        // Races. The fix reshapes a pad's D-pad and stick; a real wheel and the touch screen stay direct.
++        const float dl = digital_value(SteerLeft, keys, d), dr = digital_value(SteerRight, keys, d);
++        const float push = (steer_invert ? dl - dr : dr - dl); // keys and D-pad (button) pushes, apart from any axis
++        const bool pad_stick = !touch_steering && pad_stick_bound(d);
++        // Some handhelds' sticks report only 0 / -1 / +1: treat such a stick like the D-pad until it proves otherwise. Even
++        // such a stick can read one in-between value for a single frame while flicking across centre or full, so a hold needs
++        // at least 2 frames in a row to count; a real analogue stick clears that almost the first time it is nudged. 3 such
++        // holds (not necessarily back to back: normal driving passes through centre/full constantly, which made a single run
++        // of 12 straight frames nearly unreachable and left the D-pad model, and its sliders, driving the stick) are enough.
++        if (pad_stick && push == 0.f && std::fabs(target) > 0.03f && std::fabs(target) < 0.97f) {
++            if (++run_frames == 2) mid_frames++;
++        } else run_frames = 0;
++        if (mid_frames >= 3) seen_analog = true;
++        if (!gamepad_fix) {
++            steer = analog ? target : steer + std::clamp(target - steer, -0.12f, 0.12f); // the plain direct mapping
++        } else if (push == 0.f && analog && !pad_stick) {
++            steer = target; // a wheel or the touch screen: direct
++        } else if (push == 0.f && analog && pad_stick && seen_analog) {
++            // The game turns the car from the wheel position as it is, at every speed (research: docs/gamepad-steering.md), so
++            // the arcade's heavy wheel only limits how far a person turns it. A stick curve with the same idea: most of the
++            // travel reaches only stick_range of the lock, the last 15% opens up to the full lock, and the lock shrinks with speed.
++            constexpr float kSpeedCut = 0.45f, kSmooth = 0.18f;
++            const float v = std::clamp(speed, 0.f, 1.2f);
++            const float speed_fac = 1.f / (1.f + kSpeedCut * v * v);
++            const float a = std::fabs(target);
++            const float u = std::clamp((a - 0.85f) / 0.15f, 0.f, 1.f);
++            const float curved = std::copysign(stick_range * std::pow(a, stick_expo) + (1.f - stick_range) * u * u * (3.f - 2.f * u), target);
++            steer += (curved * std::sqrt(speed_fac) - steer) * kSmooth * speed_fac; // turn-in slows with speed too, not just the lock
++        } else {
++            // D-pad (or keys, or a stick that never reports in-between values) as the arcade wheel: a steady push against the
++            // centring spring the game commands, which steps up with speed. The lock the push balances at is sqrt(k0 / k) of the
++            // full lock (100 / 88 / 80 / 73%, a plain k0 / k falls off too steeply for a push that can't lean into the spring the
++            // way a wheel's own weight would); it is gained more slowly as the spring stiffens, and the spring brings the wheel
++            // back to centre faster, both at the same square root, not the plain ratio.
++            constexpr float k0 = 7.f / 31.f; // the lightest spring the game commands
++            constexpr int kReleaseHold = 3; // frames a let-go push still counts as held, so one gap between taps doesn't
++                                             // snap the fast speed-scaled return rate on early, same as seen_analog's debounce
++            const float k = std::max(spring, k0);
++            if (push != 0.f) { dpad_hold = push; dpad_release_frames = 0; }
++            else if (dpad_release_frames < kReleaseHold) dpad_release_frames++;
++            const float in = (push != 0.f || dpad_release_frames < kReleaseHold) ? dpad_hold : target;
++            // Same softening as the rates below: the spring is a force to push against, not a hard stop, so the lock it
++            // settles at shouldn't fall off as steeply with speed as the raw ratio would.
++            const float t = std::clamp(in, -1.f, 1.f) * std::clamp(wheel_weight * std::sqrt(k0 / k), 0.f, 1.f);
++            const bool out = t != 0.f && t * steer >= 0.f && std::fabs(t) > std::fabs(steer);
++            // sqrt, not linear, so the turn-in-slows / return-speeds-up spread at speed is softer: still true to the
++            // arcade's heavier-at-speed feel, but a quick reversal (a chicane) can still get real opposite lock in time.
++            const float rate = out ? wheel_turnin * std::sqrt(k0 / k) : wheel_return * std::sqrt(k / k0);
++            steer += std::clamp(t - steer, -rate, rate);
++        }
+     }
+     accel = value(Accelerate, keys, d);
+     brake = value(Brake, keys, d);
+diff --git a/src/app/controls.h b/src/app/controls.h
+--- a/src/app/controls.h
++++ b/src/app/controls.h
+@@ -75,11 +75,22 @@ struct Controls {
+     bool steer_invert = false;
+     // Menu selection with a pad (off: the plain mapping, as the original hardware): see Controls::sample.
+     bool gamepad_menu = false;
++    // Gamepad steering fix: on = the pad steers like the arcade wheel feels (see docs/gamepad-steering.md), off = the plain direct mapping.
++    bool gamepad_fix = false;
++    float wheel_weight = 1.0f;  // D-pad: the lock a held push keeps as the spring stiffens (1 = the arcade's 100 / 78 / 64 / 54%)
++    float wheel_turnin = 0.06f; // D-pad: lock gained per frame at the lightest spring
++    float wheel_return = 0.08f; // D-pad: lock returned per frame at the lightest spring
++    float stick_range = 0.6f;   // pad stick: share of the lock reached by normal travel (full lock only at the very end)
++    float stick_expo = 2.6f;    // pad stick: 1 = linear, higher = small pushes turn less
+
+     void set_defaults();
+     // Current value of an action, 0..1 (keys and buttons are 0 or 1).
+     float value(Action a, const bool *keys, const Devices &d) const;
+     bool analog_source(Action a, const Devices &d) const; // an axis binding is in use
++    // Pad-only helpers for the steering fix: a key / D-pad button push (no axes), and whether the steering is a pad's
++    // stick (a gamepad axis, or a joystick axis on a device that is a gamepad) and not a real wheel.
++    float digital_value(Action a, const bool *keys, const Devices &d) const;
++    bool pad_stick_bound(const Devices &d) const;
+
+     // Build this frame's I/O board inputs. Keyboard steering ramps; analogue
+     // steering and pedals are direct.
+@@ -93,6 +104,14 @@ struct Controls {
+     bool menu_event = false;  // a new menu screen opened this frame (from the game's memory)
+     int menu_sel = -1, menu_dir = 0; // the side the wheel is held at (-1 left, 0 centre, 1 right) and the last pushed direction
+     int menu_stage = 0, last_menu_stage = 0, menu_age = 0; // 0 circuit select, 1 transmission select; frames in the menus
++    // Set by the game loop each frame, from the game's memory and the drive board (see main.cpp):
++    float speed = 0.f;         // car speed, 0..~1 (HUD km/h / 215)
++    float spring = 7.f / 31.f; // the wheel's centring spring as the game commands it: 0.23 (slow) .. 0.42 (above ~255 km/h)
++    bool seen_analog = false;  // the pad stick has read a value between 0 and full: a real analogue stick, not a digital one
++    int mid_frames = 0;        // short (2+ frame) holds between 0 and full seen so far, not necessarily back to back
++    int run_frames = 0;        // consecutive such frames in the current hold
++    float dpad_hold = 0.f;     // last nonzero D-pad push direction, held through a brief release (see Controls::sample)
++    int dpad_release_frames = 0; // frames since that push was released
+ private:
+     bool held_[kNumActions] = {};
+     bool was_menu_ = false;
+diff --git a/src/app/launcher.cpp b/src/app/launcher.cpp
+--- a/src/app/launcher.cpp
++++ b/src/app/launcher.cpp
+@@ -547,6 +547,22 @@ Launcher::Result Launcher::draw(bool game_running, const Devices &devices) {
+             }
+             ImGui::TextDisabled("100%%: linear. Lower: gentler near centre. Higher: more responsive.\n"
+                                 "Wheel/joystick steering-axis bindings only; full lock is preserved.");
++            if (ImGui::Checkbox("Gamepad steering fix", &c.gamepad_fix)) cfg_.save();
++            ImGui::TextDisabled("On: the D-pad steers like the arcade wheel (the lock you can hold shrinks as the car gets\n"
++                                "faster, and the wheel springs back) and a pad stick has a curve. Off: the plain direct\n"
++                                "mapping. Wheels, the touch screen and the menus are not affected.");
++            if (c.gamepad_fix) {
++                ImGui::SetNextItemWidth(200);
++                if (ImGui::SliderFloat("D-pad wheel weight", &c.wheel_weight, 0.3f, 1.2f, "%.2f")) cfg_.save();
++                ImGui::SetNextItemWidth(200);
++                if (ImGui::SliderFloat("D-pad turn-in speed", &c.wheel_turnin, 0.02f, 0.2f, "%.2f")) cfg_.save();
++                ImGui::SetNextItemWidth(200);
++                if (ImGui::SliderFloat("D-pad return speed", &c.wheel_return, 0.02f, 0.3f, "%.2f")) cfg_.save();
++                ImGui::SetNextItemWidth(200);
++                if (ImGui::SliderFloat("Stick range", &c.stick_range, 0.4f, 1.0f, "%.2f")) cfg_.save();
++                ImGui::SetNextItemWidth(200);
++                if (ImGui::SliderFloat("Stick response (1 = linear)", &c.stick_expo, 1.0f, 4.0f, "%.1f")) cfg_.save();
++            }
+             ImGui::TextDisabled("Triggers, sticks, wheels and pedals are analogue. To bind a wheel or pedal axis,\n"
+                                 "click its button, then turn the wheel or press the pedal as far as you want full\n"
+                                 "lock or full travel to be, and let go: that sets its range.");
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -527,6 +527,11 @@ int main(int argc, char **argv) {
+                     cfg.controls.menu_event = wa != prev_a || wb != prev_b;
+                     prev_a = wa, prev_b = wb;
+                 }
++                { // car speed, from the game's memory: an integer at 0x505198, the HUD km/h is about 1.055 * x - 14.5
++                    const int32_t raw = int32_t(game->board().read_dword(0x505198));
++                    const float kmh = raw > 0 && raw < 400 ? std::max(0.f, 1.055f * float(raw) - 14.5f) : 0.f;
++                    cfg.controls.speed = kmh / 215.f;
++                }
+                 rt::Inputs inputs = cfg.controls.sample(SDL_GetKeyboardState(nullptr), devices);
+                 if (cfg.hold_test != test_hold.armed()) cfg.hold_test ? test_hold.arm() : test_hold.cancel();
+                 if (test_hold.apply(game->frames(), inputs.in0)) cfg.hold_test = false; // held: the box clears
+@@ -557,6 +562,12 @@ int main(int argc, char **argv) {
+ #else
+                        false);
+ #endif
++            { // the wheel's centring spring, as the game commands it: the D-pad steering works against it
++                using E = rt::DriveBoard::Effect;
++                const rt::DriveBoard &db = ffb.state();
++                if (db.motor_on && (db.effect == E::Centre || db.effect == E::CentreDeadZone)) cfg.controls.spring = db.level(db.effect);
++                else if (!db.motor_on || db.effect == E::None || db.effect == E::Resistance) cfg.controls.spring = 7.f / 31.f;
++            }
+             launcher.set_ffb_device(ffb.device_kind());
+             launcher.set_link_status(link_status(game->board().comm_board(), link.get(), cfg));
+             if (game->sound()) {
