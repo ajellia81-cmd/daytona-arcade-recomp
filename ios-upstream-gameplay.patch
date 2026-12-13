@@ -529,7 +529,7 @@ diff --git a/src/app/launcher.cpp b/src/app/launcher.cpp
              ImGui::TextDisabled("100%%: linear. Lower: gentler near centre. Higher: more responsive.\n"
                                  "Wheel/joystick steering-axis bindings only; full lock is preserved.");
 +            if (ImGui::Checkbox("Gamepad steering fix", &c.gamepad_fix)) cfg_.save();
-+            ImGui::TextDisabled("On: the D-pad steers like the arcade wheel (the lock you can hold shrinks as the car gets\n"
++            ImGui::TextDisabled("On: the D-pad steers like the arcade wheel (the lock you can hold shrinks as the car gets "
 +                                "faster, and the wheel springs back) and a pad stick has a curve. Off: the plain direct\n"
 +                                "mapping. Wheels, the touch screen and the menus are not affected.");
 +            if (c.gamepad_fix) {
