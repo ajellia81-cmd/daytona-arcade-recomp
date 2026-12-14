@@ -82,7 +82,15 @@ jobs:
           unzip -tq private-package/Daytona-iOS-build10-steering-wrap-unsigned.ipa
           rm -f private-package/private-build.log
           "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build10.enc build10-delivery.pub
+      - name: Preserve encrypted diagnostics on a private build failure
+        if: failure()
+        run: |
+          if [ -f private-package/private-build.log ]; then
+            find private-package -type f ! -name private-build.log -delete
+            "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build10.enc build10-delivery.pub
+          fi
       - name: Deliver only the encrypted package to an unpublished draft
+        if: always() && hashFiles('Daytona-iOS-build10.enc') != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
