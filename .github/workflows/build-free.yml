@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      header: ${{ steps.compile.outputs.header }
+      header: ${{ steps.compile.outputs.header }}
     steps:
       - uses: actions/checkout@v4
       - name: Compile public shaders without artifact storage
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare iOS source and validate prior tests
         env:
-          SHADER_HEADER: ${{ needs.shaders.outputs.header }
+          SHADER_HEADER: ${{ needs.shaders.outputs.header }}
         run: |
           git clone https://github.com/alphanu1/daytona-arcade-recomp.git source
           git -C source checkout 32967f60c01c1753b329dc4a3e943c4e1275006b
@@ -70,7 +70,7 @@ jobs:
           "$RUNNER_TEMP/daytona-venv/bin/python" -m pip install cryptography==50.0.2
       - name: Decrypt the existing approved input without logging
         env:
-          DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }
+          DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }}
         run: |
           test -n "$DAYTONA_BUILD_KEY" && test -f private-input.enc
           "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py input
@@ -84,7 +84,7 @@ jobs:
           "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build10.enc build10-delivery.pub
       - name: Deliver only the encrypted package to an unpublished draft
         env:
-          GH_TOKEN: ${{ github.token }
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="ios-build10-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
