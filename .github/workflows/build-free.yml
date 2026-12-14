@@ -1,18 +1,20 @@
-name: Free Daytona iOS and Windows audit
+name: Daytona iOS build 10 (private delivery)
 on:
-  workflow_dispatch:
   push:
-    branches: [feature/ios-platform-audit]
-    paths-ignore: ['**.md']
+    branches: [dot/ios-build10-steering-wrap]
 permissions:
   contents: read
 jobs:
   shaders:
+    if: github.repository == 'ajellia81-cmd/daytona-arcade-recomp' && github.run_attempt == 1 && contains(github.event.head_commit.message, '[daytona-build10]')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      header: ${{ steps.compile.outputs.header }
     steps:
       - uses: actions/checkout@v4
-      - name: Compile public shared shaders
+      - name: Compile public shaders without artifact storage
+        id: compile
         run: |
           git clone https://github.com/alphanu1/daytona-arcade-recomp.git source
           git -C source checkout 32967f60c01c1753b329dc4a3e943c4e1275006b
@@ -20,84 +22,82 @@ jobs:
           python3 customize_gpu_color.py
           python3 audit_launcher.py --shaders-only
           python3 source/scripts/build_shaders.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: public-gpu-shaders
-          path: source/src/app/gpu/shaders_gen.h
-          retention-days: 1
-  build:
+          python3 - <<'PY'
+          import gzip, base64, os
+          from pathlib import Path
+          encoded = base64.b64encode(gzip.compress(Path('source/src/app/gpu/shaders_gen.h').read_bytes())).decode()
+          if not 0 < len(encoded) <= 170000:
+              raise SystemExit('Compressed public shader header exceeds job-output limit')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('header='+encoded+'\n')
+          PY
+  ios:
     needs: shaders
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(contains(github.event.head_commit.message, '[ios-only]') && '[{"platform":"ios","runner":"macos-15"}]' || '[{"platform":"ios","runner":"macos-15"},{"platform":"windows","runner":"windows-2022"}]') }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 90
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch immutable public source
+      - name: Prepare iOS source and validate prior tests
+        env:
+          SHADER_HEADER: ${{ needs.shaders.outputs.header }
         run: |
           git clone https://github.com/alphanu1/daytona-arcade-recomp.git source
           git -C source checkout 32967f60c01c1753b329dc4a3e943c4e1275006b
-      - uses: actions/download-artifact@v4
-        with:
-          name: public-gpu-shaders
-          path: source/src/app/gpu
-      - name: Prepare audited source without private inputs
-        run: python free_prepare.py ${{ matrix.platform }}
-      - name: Validate iOS arm64 source and pacing
-        if: matrix.platform == 'ios'
-        run: |
+          python3 - <<'PY'
+          import gzip, base64, os
+          from pathlib import Path
+          Path('source/src/app/gpu/shaders_gen.h').write_bytes(gzip.decompress(base64.b64decode(os.environ['SHADER_HEADER'],validate=True)))
+          PY
+          python3 free_prepare.py ios
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path('source/platform/mobile/ios/Info.plist.in')
+          data, count = re.subn(r'(<key>CFBundleVersion</key>\s*<string>)(?:1|9)(</string>)', r'\g<1>10\2', p.read_text())
+          if count != 1:
+              raise SystemExit('Expected Daytona bundle build field not found')
+          p.write_text(data)
+          PY
           clang -std=c11 -fobjc-arc -fblocks -framework Foundation -I. test_ios_rumble.m -o /tmp/test-ios-rumble
           /tmp/test-ios-rumble
           clang++ -std=c++20 -DDAYTONA_IOS_PACING=1 -Isource/src test_ios_pacing.cpp source/src/app/pacing.cpp -o /tmp/test-ios-pacing
           /tmp/test-ios-pacing
           clang++ -std=c++20 -Isource/src source/tests/test_app_pacing.cpp source/src/app/pacing.cpp -o /tmp/test-desktop-pacing
           /tmp/test-desktop-pacing
-          cmake -S source -B source/build-ios-check -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DM2_ROMSET=daytona -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
-          cmake --build source/build-ios-check --config Release --target daytona_app --parallel 3
-      - name: Validate Windows app source and runtime tests
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          cmake -S source -B source/build-tests -A x64 -T ClangCL -DM2_ROMSET=daytona
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build source/build-tests --config Release --target daytona_app test_app_pacing test_app_config test_app_controls --parallel 2
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir source/build-tests -C Release -R "app_(pacing|config|controls)" --output-on-failure
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check private-build secret availability
-        id: private
-        shell: python
+          python3 -m venv "$RUNNER_TEMP/daytona-venv"
+          "$RUNNER_TEMP/daytona-venv/bin/python" -m pip install cryptography==50.0.2
+      - name: Decrypt the existing approved input without logging
         env:
-          DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }}
+          DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }
         run: |
-          import os
-          from pathlib import Path
-          available = bool(os.environ.get('DAYTONA_BUILD_KEY')) and Path('private-input.enc').exists()
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              out.write('available=' + str(available).lower() + '\n')
-          print('Private package build available:', available)
-          if not available: print('Source validation completed; encrypted package build awaits approved secret/input setup.')
-      - name: Install authenticated envelope support
-        if: steps.private.outputs.available == 'true'
-        run: python -m pip install cryptography==50.0.2
-      - name: Build using confidential inputs with private logs
-        if: steps.private.outputs.available == 'true'
-        env:
-          DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }}
+          test -n "$DAYTONA_BUILD_KEY" && test -f private-input.enc
+          "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py input
+      - name: Build and package Daytona iOS
         run: |
-          python free_crypto.py input
-          python free_build_game.py ${{ matrix.platform }}
-      - name: Encrypt all private outputs and logs
-        if: always() && steps.private.outputs.available == 'true'
+          python3 free_build_game.py ios
+          test -f private-package/BUILD_SUCCESS.txt
+          mv private-package/Daytona-iOS-build9-gamepad-widescreen-unsigned.ipa private-package/Daytona-iOS-build10-steering-wrap-unsigned.ipa
+          unzip -tq private-package/Daytona-iOS-build10-steering-wrap-unsigned.ipa
+          rm -f private-package/private-build.log
+          "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build10.enc build10-delivery.pub
+      - name: Deliver only the encrypted package to an unpublished draft
         env:
-          DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }}
-        run: python free_crypto.py output Daytona-${{ matrix.platform }}-private.enc build9-delivery.pub
-      - uses: actions/upload-artifact@v4
-        if: always() && steps.private.outputs.available == 'true'
-        with:
-          name: daytona-${{ matrix.platform }}-encrypted
-          path: Daytona-${{ matrix.platform }}-private.enc
-          retention-days: 1
-          if-no-files-found: error
+          GH_TOKEN: ${{ github.token }
+        run: |
+          set -euo pipefail
+          tag="ios-build10-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$tag" -F draft=true --jq 'select(.draft == true) | .id')
+          test -n "$id"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id")
+          test "$status" = 404
+          asset=$(gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=Daytona-iOS-build10.enc" -H 'Content-Type: application/octet-stream' --input Daytona-iOS-build10.enc --jq 'select(.state == "uploaded") | .id')
+          test -n "$asset"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '.draft')" = true
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset")
+          test "$status" = 404
+          printf 'Verified encrypted draft release %s asset %s\n' "$id" "$asset"
+      - name: Remove temporary private inputs
+        if: always()
+        run: rm -rf private-input private-package source Daytona-iOS-build10.enc
