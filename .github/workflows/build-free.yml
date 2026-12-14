@@ -1,7 +1,7 @@
 name: Daytona iOS build 11 (private delivery)
 on:
   push:
-    branches: [dot/ios-build11-steering-wrap]
+    branches: [dot/ios-build10-steering-wrap]
 permissions:
   contents: read
 jobs:
