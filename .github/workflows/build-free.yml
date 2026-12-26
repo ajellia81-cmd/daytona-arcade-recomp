@@ -66,6 +66,35 @@ jobs:
           /tmp/test-desktop-pacing
           python3 -m venv "$RUNNER_TEMP/daytona-venv"
           "$RUNNER_TEMP/daytona-venv/bin/python" -m pip install cryptography==50.0.2
+      - name: Verify private draft delivery before handling game inputs
+        id: private-delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="ios-build12-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$tag" -F draft=true --jq 'select(.draft == true) | .id')
+          test -n "$id"
+          status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id")
+          if [ "$status" != 404 ]; then
+            printf 'Anonymous draft API returned HTTP %s; stopping before decrypting game inputs.\n' "$status" >&2
+            exit 1
+          fi
+          probe=$(mktemp -d)
+          trap 'rm -rf "$probe"' EXIT
+          printf 'Public test data only.\n' > "$probe/daytona-delivery-probe.txt"
+          gh release upload "$tag" "$probe/daytona-delivery-probe.txt" --repo "$GITHUB_REPOSITORY"
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" --jq '.[] | select(.name == "daytona-delivery-probe.txt" and .state == "uploaded") | .id')
+          test -n "$asset"
+          status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -H 'Accept: application/octet-stream' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset")
+          if [ "$status" != 404 ]; then
+            printf 'Anonymous draft asset API returned HTTP %s; stopping before decrypting game inputs.\n' "$status" >&2
+            exit 1
+          fi
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern daytona-delivery-probe.txt --output "$probe/downloaded.txt"
+          cmp "$probe/daytona-delivery-probe.txt" "$probe/downloaded.txt"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset" --silent
+          printf 'tag=%s\nid=%s\n' "$tag" "$id" >> "$GITHUB_OUTPUT"
       - name: Decrypt the existing approved input without logging
         env:
           DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }}
@@ -88,21 +117,30 @@ jobs:
             "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build12.enc build12-delivery.pub
           fi
       - name: Deliver only the encrypted package to an unpublished draft
-        if: always() && hashFiles('Daytona-iOS-build12.enc') != ''
+        if: always() && steps.private-delivery.outcome == 'success' && hashFiles('Daytona-iOS-build12.enc') != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          PRIVATE_DRAFT_TAG: ${{ steps.private-delivery.outputs.tag }}
+          PRIVATE_DRAFT_ID: ${{ steps.private-delivery.outputs.id }}
         run: |
           set -euo pipefail
-          tag="ios-build12-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$tag" -F draft=true --jq 'select(.draft == true) | .id')
-          test -n "$id"
-          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id")
-          test "$status" = 404
-          asset=$(gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=Daytona-iOS-build12.enc" -H 'Content-Type: application/octet-stream' --input Daytona-iOS-build12.enc --jq 'select(.state == "uploaded") | .id')
-          test -n "$asset"
+          tag="$PRIVATE_DRAFT_TAG"
+          id="$PRIVATE_DRAFT_ID"
+          name=Daytona-iOS-build12.enc
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '.draft')" = true
-          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset")
-          test "$status" = 404
+          gh release upload "$tag" "$name" --repo "$GITHUB_REPOSITORY"
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" --jq '.[] | select(.name == "Daytona-iOS-build12.enc" and .state == "uploaded") | .id')
+          test -n "$asset"
+          status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -H 'Accept: application/octet-stream' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset")
+          if [ "$status" != 404 ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset" --silent
+            printf 'Anonymous encrypted asset API returned HTTP %s; removed the encrypted asset.\n' "$status" >&2
+            exit 1
+          fi
+          probe=$(mktemp -d)
+          trap 'rm -rf "$probe"' EXIT
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name" --output "$probe/$name"
+          cmp "$name" "$probe/$name"
           printf 'Verified encrypted draft release %s asset %s\n' "$id" "$asset"
       - name: Remove temporary private inputs
         if: always()
