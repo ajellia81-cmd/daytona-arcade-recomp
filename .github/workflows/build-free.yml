@@ -1,12 +1,12 @@
-name: Daytona iOS build 11 (private delivery)
+name: Daytona iOS build 12 (private delivery)
 on:
   push:
-    branches: [dot/ios-build10-steering-wrap]
+    branches: [feature/ios-motion-build12]
 permissions:
   contents: read
 jobs:
   shaders:
-    if: github.repository == 'ajellia81-cmd/daytona-arcade-recomp' && github.event.repository.private == false && github.run_attempt == 1 && contains(github.event.head_commit.message, '[daytona-build11]')
+    if: github.repository == 'ajellia81-cmd/daytona-arcade-recomp' && github.event.repository.private == false && github.run_attempt == 1 && contains(github.event.head_commit.message, '[daytona-build12]')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -33,7 +33,7 @@ jobs:
           PY
   ios:
     needs: shaders
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 90
     permissions:
       contents: write
@@ -51,15 +51,13 @@ jobs:
           Path('source/src/app/gpu/shaders_gen.h').write_bytes(gzip.decompress(base64.b64decode(os.environ['SHADER_HEADER'],validate=True)))
           PY
           python3 free_prepare.py ios
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-          p = Path('source/platform/mobile/ios/Info.plist.in')
-          data, count = re.subn(r'(<key>CFBundleVersion</key>\s*<string>)(?:1|9)(</string>)', r'\g<1>11\2', p.read_text())
-          if count != 1:
-              raise SystemExit('Expected Daytona bundle build field not found')
-          p.write_text(data)
-          PY
+          test "$(uname -m)" = arm64
+          clang++ -std=c++20 -Isource/src -Imotion motion/fixture.cpp -o /tmp/motion-slots
+          /tmp/motion-slots
+          for name in geo pair; do
+            clang++ -std=c++20 -Isource/src -Imotion "motion/${name}_fixture.cpp" source/src/runtime/geo.cpp -o "/tmp/motion-${name}"
+            "/tmp/motion-${name}"
+          done
           clang -std=c11 -fobjc-arc -fblocks -framework Foundation -I. test_ios_rumble.m -o /tmp/test-ios-rumble
           /tmp/test-ios-rumble
           clang++ -std=c++20 -DDAYTONA_IOS_PACING=1 -Isource/src test_ios_pacing.cpp source/src/app/pacing.cpp -o /tmp/test-ios-pacing
@@ -78,29 +76,29 @@ jobs:
         run: |
           python3 free_build_game.py ios
           test -f private-package/BUILD_SUCCESS.txt
-          mv private-package/Daytona-iOS-build9-gamepad-widescreen-unsigned.ipa private-package/Daytona-iOS-build11-steering-wrap-unsigned.ipa
-          unzip -tq private-package/Daytona-iOS-build11-steering-wrap-unsigned.ipa
+          mv private-package/Daytona-iOS-build9-gamepad-widescreen-unsigned.ipa private-package/Daytona-iOS-build12-3d-motion-unsigned.ipa
+          unzip -tq private-package/Daytona-iOS-build12-3d-motion-unsigned.ipa
           rm -f private-package/private-build.log
-          "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build11.enc build10-delivery.pub
+          "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build12.enc build12-delivery.pub
       - name: Preserve encrypted diagnostics on a private build failure
         if: failure()
         run: |
           if [ -f private-package/private-build.log ]; then
             find private-package -type f ! -name private-build.log -delete
-            "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build11.enc build10-delivery.pub
+            "$RUNNER_TEMP/daytona-venv/bin/python" free_crypto.py output Daytona-iOS-build12.enc build12-delivery.pub
           fi
       - name: Deliver only the encrypted package to an unpublished draft
-        if: always() && hashFiles('Daytona-iOS-build11.enc') != ''
+        if: always() && hashFiles('Daytona-iOS-build12.enc') != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="ios-build11-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tag="ios-build12-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$tag" -F draft=true --jq 'select(.draft == true) | .id')
           test -n "$id"
           status=$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id")
           test "$status" = 404
-          asset=$(gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=Daytona-iOS-build11.enc" -H 'Content-Type: application/octet-stream' --input Daytona-iOS-build11.enc --jq 'select(.state == "uploaded") | .id')
+          asset=$(gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=Daytona-iOS-build12.enc" -H 'Content-Type: application/octet-stream' --input Daytona-iOS-build12.enc --jq 'select(.state == "uploaded") | .id')
           test -n "$asset"
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '.draft')" = true
           status=$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset")
@@ -108,4 +106,4 @@ jobs:
           printf 'Verified encrypted draft release %s asset %s\n' "$id" "$asset"
       - name: Remove temporary private inputs
         if: always()
-        run: rm -rf private-input private-package source Daytona-iOS-build11.enc
+        run: rm -rf private-input private-package source Daytona-iOS-build12.enc

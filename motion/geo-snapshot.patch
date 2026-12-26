@@ -1,0 +1,143 @@
+--- a/src/runtime/geo.h
++++ b/src/runtime/geo.h
+@@ -18,6 +18,9 @@
+ #include <cstdint>
+ #include <stdexcept>
+ #include <vector>
++#include <memory>
++#include <array>
++#include <span>
+ 
+ namespace rt {
+ 
+@@ -162,6 +165,16 @@
+     // read_start (the geometrizer's read-start register).
+     void parse(uint32_t read_start);
+ 
++    struct MotionObject {
++        uint32_t slot, opcode, texture_points, texture_header, model, count, mode;
++        std::array<float,12> matrix;
++    };
++    struct MotionSnapshot;
++    void capture_motion(bool enabled) { capture_motion_ = enabled; if (!enabled) motion_.reset(); }
++    std::unique_ptr<MotionSnapshot> take_motion() { return std::move(motion_); }
++    // Synchronous replay: immutable ROM backing belongs to the source Geo.
++    std::vector<GeoPoly> replay_motion(const MotionSnapshot &, std::span<const MotionObject>) const;
++
+     // This frame's output.
+     std::vector<GeoPoly> polys;       // kept polygons, in the order added
+     std::vector<uint32_t> pushed;     // every word handed to the rasterizer
+@@ -222,6 +235,15 @@
+         uint32_t polygon_ram1[0x8000] = {};
+     };
+ 
++    struct MotionSnapshot {
++        std::array<uint32_t,0x8000> words;
++        raster_state raster;
++        geo_state geo;
++        uint32_t start;
++        int wide_margin;
++        std::vector<MotionObject> objects;
++    };
++
+     int windows() const { return raster_.cur_window; } // after parse: the last window used
+     void zclip_w(uint32_t data) { raster_.master_z_clip = uint8_t(data); } // model2_3d_zclip_w
+     // Widescreen (enhancement, 0 = off): a full-width viewport's left and right
+@@ -230,6 +252,11 @@
+     void set_wide_margin(int pixels) { wide_margin_ = pixels; }
+ 
+ private:
++    Geo(const Geo &, MotionSnapshot &);
++    bool capture_motion_ = false;
++    std::unique_ptr<MotionSnapshot> motion_;
++    std::span<const MotionObject> overrides_;
++    size_t override_at_ = 0;
+     int wide_margin_ = 0;
+     std::vector<uint32_t> polygon_rom_;
+     std::vector<uint16_t> texture_rom_;
+--- a/src/runtime/geo.cpp
++++ b/src/runtime/geo.cpp
+@@ -1580,6 +1580,7 @@
+ GeoPtr Geo::geo_object_data(geo_state *geo, uint32_t opcode, GeoPtr input)
+ {
+ 	raster_state *raster = geo->raster;
++	const uint32_t object_slot = input.i;
+ 	uint32_t  tpa = *input++;     /* Texture Point Address */
+ 	uint32_t  tha = *input++;     /* Texture Header Address */
+ 	uint32_t  oba = *input++;     /* Object Address */
+@@ -1626,6 +1627,28 @@
+ 		obp = GeoPtr{geo->polygon_ram0, 0x8000, oba & 0x7fff};
+ 	}
+ 
++    if (motion_) {
++        MotionObject object{object_slot, opcode, tpa, tha, oba, obc, geo->mode, {}};
++        std::copy_n(geo->matrix, 12, object.matrix.begin());
++        motion_->objects.push_back(object);
++    }
++    // An override is scoped to this draw, so later 0x0c translations keep
++    // their original rotation and the game never sees a blended matrix.
++    struct Restore {
++        float *matrix;
++        std::array<float,12> original;
++        ~Restore() { if (matrix) std::copy(original.begin(), original.end(), matrix); }
++    } saved{};
++    if (override_at_ < overrides_.size()) {
++        const auto &o = overrides_[override_at_++];
++        if (o.slot == object_slot && o.opcode == opcode && o.model == oba &&
++            o.texture_points == tpa && o.texture_header == tha && o.count == obc && o.mode == geo->mode) {
++            saved.matrix = geo->matrix;
++            std::copy_n(geo->matrix, 12, saved.original.begin());
++            std::copy(o.matrix.begin(), o.matrix.end(), geo->matrix);
++        }
++    }
++
+ 	// if count == 0 then rolls over to max size
+ 	// Virtual On & Gunblade NY
+ 	if (obc == 0)
+@@ -2219,8 +2242,46 @@
+ 	return input;
+ }
+ 
++Geo::Geo(const Geo &owner, MotionSnapshot &snap) : wide_margin_(snap.wide_margin),
++    buffer_(snap.words.data()), raster_(snap.raster), geo_(snap.geo) {
++    geo_.raster = &raster_;
++    // Never retain pointers to the original mutable raster or display list.
++    raster_.texture_rom = owner.raster_.texture_rom;
++    geo_.polygon_rom = owner.geo_.polygon_rom;
++#ifdef M2_DC_MEMORY
++    raster_.rom = owner.raster_.rom;
++    geo_.rom = owner.geo_.rom;
++#endif
++}
++
++std::vector<GeoPoly> Geo::replay_motion(const MotionSnapshot &snapshot,
++                                       std::span<const MotionObject> overrides) const {
++    auto scratch = std::make_unique<MotionSnapshot>(snapshot);
++    auto renderer = std::unique_ptr<Geo>(new Geo(*this, *scratch));
++    renderer->overrides_ = overrides;
++    renderer->parse(scratch->start);
++    return std::move(renderer->polys);
++}
++
+ void Geo::parse(uint32_t read_start)
+ {
++    if (capture_motion_) {
++        if (!motion_) motion_ = std::make_unique<MotionSnapshot>();
++        std::copy_n(buffer_, motion_->words.size(), motion_->words.begin());
++        motion_->raster = raster_;
++        motion_->geo = geo_;
++        motion_->geo.raster = nullptr;
++        motion_->geo.polygon_rom = nullptr;
++        motion_->raster.texture_rom = nullptr;
++#ifdef M2_DC_MEMORY
++        motion_->raster.rom = nullptr;
++        motion_->geo.rom = nullptr;
++#endif
++        motion_->start = read_start;
++        motion_->wide_margin = wide_margin_;
++        motion_->objects.clear();
++    }
++    override_at_ = 0;
+ 	uint32_t  address = (read_start & 0x1ffff)/4;
+ 	GeoPtr input = buf(address);
+ 	uint32_t  opcode;
