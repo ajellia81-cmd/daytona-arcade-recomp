@@ -15,7 +15,7 @@ def verify(url, opener, now=time.time, sleep=time.sleep):
     # Only run against the exact intended release or asset API on GitHub.
     if not re.fullmatch(r"https://api\.github\.com/repos/[\w.-]+/[\w.-]+/releases/(?:assets/)?[0-9]+", url, re.ASCII):
         raise ValueError("Unexpected draft probe URL")
-    budget = 120
+    budget = 3700  # One full anonymous primary-rate-limit window, plus clock skew
     for attempt in range(3):
         req = Request(url, headers={"Accept": "application/octet-stream" if "/assets/" in url else "application/vnd.github+json",
                                     "User-Agent": "Daytona-private-draft-visibility-check"})
@@ -47,7 +47,7 @@ def verify(url, opener, now=time.time, sleep=time.sleep):
         elif not delay and (code == 429 or b"secondary rate limit" in body):
             delay = 60 * (2 ** attempt)
         if not delay or delay > budget or attempt == 2:
-            raise ValueError("Cannot confirm anonymous HTTP 404 within the retry window; stopping")
+            raise ValueError(f"Cannot confirm anonymous HTTP 404; required wait={delay}s, remaining budget={budget}s, attempt={attempt + 1}")
         print(f"GitHub explicitly throttled the probe; waiting {delay}s before repeat", flush=True)
         sleep(delay)
         budget -= delay
