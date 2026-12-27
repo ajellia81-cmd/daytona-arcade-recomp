@@ -64,6 +64,7 @@ edit('app/main.cpp','        if (new_frame && hardware) {','''#ifdef SDL_PLATFOR
             restore_polys.video->set_render_polys(&*motion_polys);
             new_frame=true;
         }
+        const bool motion_fresh = new_frame;
 #endif
         if (new_frame && hardware) {''')
 # The launcher can reset/destroy the current board later in the same iteration.
@@ -92,6 +93,7 @@ edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native
                 cfg_.save();
             }
             ImGui::TextWrapped("Interpolates the 3D scene at the display cadence when above 65 Hz. Game remains at arcade speed.");
+            ImGui::TextWrapped("Build 13 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
             if (ImGui::Checkbox("VRR pacing (iOS native request, experimental)", &cfg_.pace_vrr)) {''')
 edit('app/launcher.cpp','                if (cfg_.pace_vrr) cfg_.pace_sync_display = false;',
      '                if (cfg_.pace_vrr) cfg_.pace_sync_display = cfg_.pace_motion = false;')
@@ -102,29 +104,37 @@ edit('app/main.cpp','cfg.draw_mode == 0 && pacer.pacing()', 'cfg.draw_mode == 0 
 edit('app/main.cpp','        SDL_SubmitGPUCommandBuffer(cmd);','''#ifdef SDL_PLATFORM_IOS
         static uint64_t motion_picture_id = 0;
         const auto motion_props = SDL_GetWindowProperties(window);
-        SDL_SetNumberProperty(motion_props, "daytona.motion.picture", motion_on && game && !in_launcher && swap ? ++motion_picture_id : 0);
-        SDL_SetNumberProperty(motion_props, "daytona.motion.source", motion_on && game && !in_launcher && swap ? game->frames() : 0);
+        const bool motion_measure = game && !in_launcher && !motion_background && swap;
+        SDL_SetNumberProperty(motion_props, "daytona.motion.picture", motion_measure ? ++motion_picture_id : 0);
+        SDL_SetNumberProperty(motion_props, "daytona.motion.source", motion_measure ? game->frames() : 0);
         SDL_SetFloatProperty(motion_props, "daytona.motion.fraction",
-                             motion_polys ? float(pacer.clock_fraction()) : -1.f);
+                             motion_measure && motion_fresh && hardware && motion_polys ? float(pacer.clock_fraction()) : -1.f);
+        // Immutable submission metadata: width/height use 16 bits each; flags above.
+        const long long metadata = (static_cast<long long>(sw & 0xffff) << 16) | (sh & 0xffff)
+            | (static_cast<long long>(cfg.pace_motion) << 32)
+            | (static_cast<long long>(motion_on) << 33)
+            | (static_cast<long long>(motion_fresh) << 34)
+            | (static_cast<long long>(hardware) << 35);
+        SDL_SetNumberProperty(motion_props, "daytona.motion.metadata", metadata);
 #endif
         SDL_SubmitGPUCommandBuffer(cmd);''')
 metal='extern/sdl3/src/gpu/metal/SDL_gpu_metal.m'
 # Keep the existing pacing handler; extend its arguments using per-command
 # values copied into the block rather than reading properties on completion.
 edit(metal,'- (void)recordTime:(double)time generation:(long long)generation;',
-     '- (void)recordTime:(double)time generation:(long long)generation picture:(long long)picture source:(long long)source fraction:(double)fraction;')
+     '- (void)recordTime:(double)time generation:(long long)generation picture:(long long)picture source:(long long)source fraction:(double)fraction metadata:(long long)metadata;')
 edit(metal,'            if (probe) {\n                [windowData->drawable addPresentedHandler:', '''            const long long picture = SDL_GetNumberProperty(props, "daytona.motion.picture", 0);
             const long long source = SDL_GetNumberProperty(props, "daytona.motion.source", 0);
             const double fraction = SDL_GetFloatProperty(props, "daytona.motion.fraction", -1.f);
+            const long long metadata = SDL_GetNumberProperty(props, "daytona.motion.metadata", 0);
             if (probe) {
                 [windowData->drawable addPresentedHandler:''')
 edit(metal,'[probe recordTime:drawable.presentedTime generation:generation];',
-     '[probe recordTime:drawable.presentedTime generation:generation picture:picture source:source fraction:fraction];')
+     '[probe recordTime:drawable.presentedTime generation:generation picture:picture source:source fraction:fraction metadata:metadata];')
 edit('platform/mobile/ios/ios_pacing.mm','- (void)recordTime:(double)time generation:(long long)generation;',
-     '- (void)recordTime:(double)time generation:(long long)generation picture:(long long)picture source:(long long)source fraction:(double)fraction;')
+     '- (void)recordTime:(double)time generation:(long long)generation picture:(long long)picture source:(long long)source fraction:(double)fraction metadata:(long long)metadata;')
 edit('platform/mobile/ios/ios_pacing.mm','- (void)recordTime:(double)time generation:(long long)generation {',
-     '- (void)recordTime:(double)time generation:(long long)generation picture:(long long)picture source:(long long)source fraction:(double)fraction {')
+     '- (void)recordTime:(double)time generation:(long long)generation picture:(long long)picture source:(long long)source fraction:(double)fraction metadata:(long long)metadata {')
 edit('platform/mobile/ios/ios_pacing.mm','        self.previous = time;', '''        self.previous = time;
-        if (picture > 0)
-            SDL_Log("daytona.motion,picture=%lld,source=%lld,fraction=%.6f,presented=%.9f",
-                    picture,source,fraction,time);''')
+        if (picture > 0 && captureMotion && !motionRows.push({generation, picture, source, metadata, time, fraction}))
+            ++motionDropped;''')

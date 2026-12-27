@@ -3,12 +3,33 @@
 #include "ios_pacing.h"
 #include "app/pacing.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 
 // A retained presentation handler owns its probe until Metal calls it.
 // No callback dereferences a destroyed SDL window or window properties.
-@interface DaytonaPacingProbe : NSObject
+namespace {
+struct MotionRow {
+    long long generation, picture, source, metadata;
+    double time, fraction;
+};
+struct MotionRows {
+    std::array<MotionRow, 512> rows{};
+    size_t size = 0;
+    bool push(MotionRow row) {
+        if (size == rows.size()) return false;
+        rows[size++] = row;
+        return true;
+    }
+};
+}
+@interface DaytonaPacingProbe : NSObject {
+@public
+    MotionRows motionRows;
+    unsigned long long motionDropped;
+    bool captureMotion;
+}
 @property(nonatomic) uint64_t generation;
 @property(nonatomic) uint64_t samples;
 @property(nonatomic) double previous;
@@ -48,6 +69,28 @@ int activeMode = -1;
 bool activePlaying = false, nativeFallback = false;
 uint64_t nextTick = 0, changedAt = 0, lastLog = 0;
 FILE *logFile;
+FILE *motionFile;
+void flushMotion(bool closing = false) {
+    if (!motionFile) return;
+    MotionRows batch;
+    unsigned long long dropped;
+    @synchronized(probe) {
+        if (closing) probe->captureMotion = false;
+        batch.size = probe->motionRows.size;
+        std::copy_n(probe->motionRows.rows.begin(), batch.size, batch.rows.begin());
+        probe->motionRows.size = 0;
+        dropped = probe->motionDropped;
+    }
+    for (size_t i = 0; i < batch.size; ++i) {
+        const auto &r = batch.rows[i];
+        const auto m = static_cast<unsigned long long>(r.metadata);
+        std::fprintf(motionFile, "%lld,%lld,%lld,%.9f,%u,%u,%u,%.8f,%u,%u,%u,%llu\n",
+            r.generation, r.picture, r.source, r.time, unsigned((m >> 32) & 1),
+            unsigned((m >> 33) & 1), unsigned((m >> 34) & 1), r.fraction,
+            unsigned((m >> 35) & 1), unsigned((m >> 16) & 0xffff), unsigned(m & 0xffff), dropped);
+    }
+    std::fflush(motionFile);
+}
 double requested = 0;
 void resetProbe() {
     @synchronized(probe) {
@@ -72,6 +115,13 @@ void ios_pacing_update(SDL_Window *window, int mode, bool playing) {
         if (documents) {
             std::string path = std::string(documents) + "daytona-pacing.csv";
             logFile = std::fopen(path.c_str(), "a");
+            std::string motionPath = std::string(documents) + "daytona-motion.csv";
+            motionFile = std::fopen(motionPath.c_str(), "w");
+            if (motionFile) {
+                std::fputs("generation,picture_id,source_tick,presented_s,option_on,eligible,fresh_picture,blend_fraction,hardware_renderer,output_width,output_height,buffer_dropped_total\n", motionFile);
+                std::fflush(motionFile);
+                @synchronized(probe) { probe->captureMotion = true; }
+            }
             if (logFile) std::fprintf(logFile, "session,mode,playing,requested_hz,displaylink_hz,presentation_samples,presentation_mean_ms,min_ms,max_ms,metal_request_fallback,hardware_vrr_verified\n");
         }
     }
@@ -111,6 +161,7 @@ void ios_pacing_update(SDL_Window *window, int mode, bool playing) {
     SDL_SetFloatProperty(SDL_GetWindowProperties(window), "daytona.pacing.minimum_duration", float(duration));
     if (now - lastLog >= 1000000000ULL) {
         lastLog = now;
+        flushMotion();
         if (logFile) {
             std::fprintf(logFile, "%llu,%d,%d,%.5f,%.3f,%llu,%.4f,%.4f,%.4f,%d,0\n",
                 (unsigned long long)(now / 1000000), mode, playing, requested, callback > 0 ? 1 / callback : 0,
@@ -148,6 +199,9 @@ void ios_pacing_close() {
     [displayLink invalidate];
     displayLink = nil;
     if (activeWindow) SDL_ClearProperty(SDL_GetWindowProperties(activeWindow), "daytona.pacing.probe");
+    flushMotion(true);
+    if (motionFile) std::fclose(motionFile);
+    motionFile = nullptr;
     probe = nil; // in-flight Metal blocks retain the old object safely
     if (logFile) std::fclose(logFile);
     logFile = nullptr;
