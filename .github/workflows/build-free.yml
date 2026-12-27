@@ -4,9 +4,12 @@ on:
     branches: [feature/ios-motion-build12]
 permissions:
   contents: read
+concurrency:
+  group: daytona-build12-private-delivery
+  cancel-in-progress: false
 jobs:
   shaders:
-    if: github.repository == 'ajellia81-cmd/daytona-arcade-recomp' && github.event.repository.private == false && github.run_attempt == 1 && contains(github.event.head_commit.message, '[daytona-build12]')
+    if: github.repository == 'ajellia81-cmd/daytona-arcade-recomp' && github.event.repository.private == false && contains(github.event.head_commit.message, '[daytona-build12]')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -33,39 +36,26 @@ jobs:
           PY
   ios:
     needs: shaders
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare iOS source and validate prior tests
-        env:
-          SHADER_HEADER: ${{ needs.shaders.outputs.header }}
+      - name: Verify standard Intel host and pinned iPhoneOS toolchain
         run: |
-          git clone https://github.com/alphanu1/daytona-arcade-recomp.git source
-          git -C source checkout 32967f60c01c1753b329dc4a3e943c4e1275006b
-          python3 - <<'PY'
-          import gzip, base64, os
-          from pathlib import Path
-          Path('source/src/app/gpu/shaders_gen.h').write_bytes(gzip.decompress(base64.b64decode(os.environ['SHADER_HEADER'],validate=True)))
-          PY
-          python3 free_prepare.py ios
-          test "$(uname -m)" = arm64
-          clang++ -std=c++20 -Isource/src -Imotion motion/fixture.cpp -o /tmp/motion-slots
-          /tmp/motion-slots
-          for name in geo pair; do
-            clang++ -std=c++20 -Isource/src -Imotion "motion/${name}_fixture.cpp" source/src/runtime/geo.cpp -o "/tmp/motion-${name}"
-            "/tmp/motion-${name}"
-          done
-          clang -std=c11 -fobjc-arc -fblocks -framework Foundation -I. test_ios_rumble.m -o /tmp/test-ios-rumble
-          /tmp/test-ios-rumble
-          clang++ -std=c++20 -DDAYTONA_IOS_PACING=1 -Isource/src test_ios_pacing.cpp source/src/app/pacing.cpp -o /tmp/test-ios-pacing
-          /tmp/test-ios-pacing
-          clang++ -std=c++20 -Isource/src source/tests/test_app_pacing.cpp source/src/app/pacing.cpp -o /tmp/test-desktop-pacing
-          /tmp/test-desktop-pacing
-          python3 -m venv "$RUNNER_TEMP/daytona-venv"
-          "$RUNNER_TEMP/daytona-venv/bin/python" -m pip install cryptography==50.0.2
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcode=/Applications/Xcode_26.3.app/Contents/Developer
+          test -d "$xcode"
+          printf 'DEVELOPER_DIR=%s\n' "$xcode" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$xcode"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          probe=$(mktemp -d)
+          trap 'rm -rf "$probe"' EXIT
+          printf 'int daytona_target_probe(void) { return 12; }\n' | xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -x c -c -o "$probe/arm64.o" -
+          test "$(lipo -archs "$probe/arm64.o")" = arm64
       - name: Verify private draft delivery before handling game inputs
         id: private-delivery
         env:
@@ -95,6 +85,32 @@ jobs:
           cmp "$probe/daytona-delivery-probe.txt" "$probe/downloaded.txt"
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset" --silent
           printf 'tag=%s\nid=%s\n' "$tag" "$id" >> "$GITHUB_OUTPUT"
+      - name: Prepare iOS source and validate prior tests
+        env:
+          SHADER_HEADER: ${{ needs.shaders.outputs.header }}
+        run: |
+          git clone https://github.com/alphanu1/daytona-arcade-recomp.git source
+          git -C source checkout 32967f60c01c1753b329dc4a3e943c4e1275006b
+          python3 - <<'PY'
+          import gzip, base64, os
+          from pathlib import Path
+          Path('source/src/app/gpu/shaders_gen.h').write_bytes(gzip.decompress(base64.b64decode(os.environ['SHADER_HEADER'],validate=True)))
+          PY
+          python3 free_prepare.py ios
+          clang++ -std=c++20 -Isource/src -Imotion motion/fixture.cpp -o /tmp/motion-slots
+          /tmp/motion-slots
+          for name in geo pair; do
+            clang++ -std=c++20 -Isource/src -Imotion "motion/${name}_fixture.cpp" source/src/runtime/geo.cpp -o "/tmp/motion-${name}"
+            "/tmp/motion-${name}"
+          done
+          clang -std=c11 -fobjc-arc -fblocks -framework Foundation -I. test_ios_rumble.m -o /tmp/test-ios-rumble
+          /tmp/test-ios-rumble
+          clang++ -std=c++20 -DDAYTONA_IOS_PACING=1 -Isource/src test_ios_pacing.cpp source/src/app/pacing.cpp -o /tmp/test-ios-pacing
+          /tmp/test-ios-pacing
+          clang++ -std=c++20 -Isource/src source/tests/test_app_pacing.cpp source/src/app/pacing.cpp -o /tmp/test-desktop-pacing
+          /tmp/test-desktop-pacing
+          python3 -m venv "$RUNNER_TEMP/daytona-venv"
+          "$RUNNER_TEMP/daytona-venv/bin/python" -m pip install cryptography==50.0.2
       - name: Decrypt the existing approved input without logging
         env:
           DAYTONA_BUILD_KEY: ${{ secrets.DAYTONA_BUILD_KEY }}
