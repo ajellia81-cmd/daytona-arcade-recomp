@@ -12,29 +12,57 @@ class ArcadeMotion {
     static Key key(const O& x) {
         return {x.slot,x.opcode,x.texture_points,x.texture_header,x.model,x.count,x.mode};
     }
+    static Key relative_key(const S& s,const O& x) {
+        // Model 2 read_start is a byte address; the decoder slot is a word
+        // index after reading the opcode. A relocated list keeps relative
+        // command positions. Keep the complete draw signature in the key.
+        auto k=key(x);
+        std::get<0>(k)=(x.slot - ((s.start & 0x1ffffu)/4)) & 0x7fffu;
+        return k;
+    }
     std::unique_ptr<S> current_;
     std::vector<O> start_, work_;
     uint64_t frame_ = 0;
     bool valid_ = false;
 public:
-    void clear() { current_.reset(); start_.clear(); work_.clear(); valid_=false; }
+    enum Status : unsigned { Off, FilteredScene, NoCapture, Warmup, TickGap, RasterChange,
+        TooFewMatches, NoCameraConsensus, CameraJump, RotationCut, Ready, InvalidPhase };
+private:
+    Status status_ = Warmup;
+    unsigned objects_ = 0, matches_ = 0;
+public:
+    void clear(Status why=Off) {
+        current_.reset(); start_.clear(); work_.clear(); valid_=false;
+        status_=why; objects_=matches_=0;
+    }
+    uint64_t diagnostic() const {
+        return unsigned(status_) | (uint64_t(std::min(objects_,1023u)) << 4)
+            | (uint64_t(std::min(matches_,1023u)) << 14);
+    }
     void push(uint64_t frame, std::unique_ptr<S> next) {
         valid_=false;
-        if(!next) { clear(); return; }
+        matches_=0;
+        if(!next) { clear(NoCapture); return; }
+        objects_=static_cast<unsigned>(next->objects.size());
+        status_=!current_ ? Warmup : frame!=frame_+1 ? TickGap : RasterChange;
         if(current_ && frame==frame_+1 && current_->wide_margin==next->wide_margin &&
            current_->raster.master_z_clip==next->raster.master_z_clip) {
+            const bool relocated=(current_->start & 0x1ffffu)!=(next->start & 0x1ffffu);
+            const auto match_key=[&](const S& s,const O& x) {
+                return relocated ? relative_key(s,x) : key(x);
+            };
             std::map<Key,const O*> by_key;
             for(const auto& x:current_->objects) {
-                auto [it, fresh]=by_key.emplace(key(x),&x);
+                auto [it, fresh]=by_key.emplace(match_key(*current_,x),&x);
                 if(!fresh) it->second=nullptr;
             }
             std::map<Key,unsigned> uses;
-            for(const auto& x:next->objects) ++uses[key(x)];
+            for(const auto& x:next->objects) ++uses[match_key(*next,x)];
             motion::Snapshot a{},b{};
             start_=next->objects;
             unsigned n=0;
             for(auto& x:start_) {
-                const auto k=key(x);
+                const auto k=match_key(*next,x);
                 auto it=by_key.find(k);
                 if(it==by_key.end() || !it->second || uses[k]!=1) continue;
                 const auto& y=it->second->matrix;
@@ -42,9 +70,14 @@ public:
                 a.objects.push_back({n,0,y}); b.objects.push_back({n++,0,x.matrix});
                 x.matrix=y;
             }
-            auto camera=motion::camera_shift(a,b);
-            valid_=camera && next->objects.size()>=3 && n>=next->objects.size()/2 &&
-                std::all_of(camera->begin(),camera->end(),[](float v){return std::abs(v)<=8.f;});
+            matches_=n;
+            const auto camera=n>=3 ? motion::camera_shift(a,b) : std::nullopt;
+            if(n<3 || n<next->objects.size()/2) status_=TooFewMatches;
+            else if(!camera) status_=NoCameraConsensus;
+            else if(!std::all_of(camera->begin(),camera->end(),[](float v){return std::abs(v)<=8.f;}))
+                status_=CameraJump;
+            else status_=Ready;
+            valid_=status_==Ready;
             if(valid_) {
                 // Reject a large camera rotation before rendering any interpolated object.
                 unsigned stable=0;
@@ -55,6 +88,7 @@ public:
                     stable+=ok;
                 }
                 valid_=stable>n/2;
+                if(!valid_) status_=RotationCut;
             }
             if(valid_) for(size_t i=0;i<start_.size();++i) {
                 const auto& dst=next->objects[i].matrix;
@@ -68,7 +102,9 @@ public:
         frame_=frame;
     }
     std::optional<std::vector<rt::GeoPoly>> picture(const rt::Geo& geo,float t) {
-        if(!valid_ || !std::isfinite(t) || t<0 || t>=1) return {};
+        if(!valid_) return {};
+        if(!std::isfinite(t) || t<0 || t>=1) { status_=InvalidPhase; return {}; }
+        status_=Ready;
         work_=current_->objects;
         for(size_t i=0;i<work_.size();++i)
             work_[i].matrix=motion::interpolate(start_[i].matrix,work_[i].matrix,t);

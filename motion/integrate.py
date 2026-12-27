@@ -49,7 +49,7 @@ edit('app/main.cpp','                game->run_frame(inputs);','''              
                     auto snapshot=game->board().motion_geo().take_motion();
                     if (game->board().video().motion_scene())
                         motion.push(game->frames(),std::move(snapshot));
-                    else motion.clear();
+                    else motion.clear(app::ArcadeMotion::FilteredScene);
                 }
 #endif''')
 edit('app/main.cpp','        if (new_frame && hardware) {','''#ifdef SDL_PLATFORM_IOS
@@ -75,7 +75,13 @@ edit('app/main.cpp','        if (new_frame) {','''#ifdef SDL_PLATFORM_IOS
         }
 #endif
         if (new_frame) {''')
-edit('runtime/video.h','    int gpu_windows() const', '    bool motion_scene() const { return scene(); }\n    int gpu_windows() const')
+edit('runtime/video.h','    int gpu_windows() const', '''    bool motion_scene() {
+        // At 4:3 screen_update skips the widescreen coverage calculation.
+        // Only do this extra work when the iOS interpolation path requests it.
+        if (!gpu_polys_ || gpu_polys_->empty() || gpu_windows_ > 1) return false;
+        return margin_ ? scene() :
+            raster_.coverage_estimate(*gpu_polys_, gpu_windows_, crtc_x_, crtc_y_) >= 15;
+    }\n    int gpu_windows() const''')
 edit('app/config.h','    bool pace_vrr = false;', '''#ifdef SDL_PLATFORM_IOS
     bool pace_motion = false;
 #endif
@@ -93,7 +99,7 @@ edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native
                 cfg_.save();
             }
             ImGui::TextWrapped("Interpolates the 3D scene at the display cadence when above 65 Hz. Game remains at arcade speed.");
-            ImGui::TextWrapped("Build 13 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
+            ImGui::TextWrapped("Build 14 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
             if (ImGui::Checkbox("VRR pacing (iOS native request, experimental)", &cfg_.pace_vrr)) {''')
 edit('app/launcher.cpp','                if (cfg_.pace_vrr) cfg_.pace_sync_display = false;',
      '                if (cfg_.pace_vrr) cfg_.pace_sync_display = cfg_.pace_motion = false;')
@@ -114,7 +120,8 @@ edit('app/main.cpp','        SDL_SubmitGPUCommandBuffer(cmd);','''#ifdef SDL_PLA
             | (static_cast<long long>(cfg.pace_motion) << 32)
             | (static_cast<long long>(motion_on) << 33)
             | (static_cast<long long>(motion_fresh) << 34)
-            | (static_cast<long long>(hardware) << 35);
+            | (static_cast<long long>(hardware) << 35)
+            | (static_cast<long long>(motion.diagnostic()) << 36);
         SDL_SetNumberProperty(motion_props, "daytona.motion.metadata", metadata);
 #endif
         SDL_SubmitGPUCommandBuffer(cmd);''')

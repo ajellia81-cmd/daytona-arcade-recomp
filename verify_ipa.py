@@ -9,14 +9,14 @@ assert info['CFBundleIdentifier'] == 'com.boucydesigns.daytona'
 assert info['CADisableMinimumFrameDurationOnPhone'] is True
 assert info['UIFileSharingEnabled'] is True
 assert info['CFBundleShortVersionString'] == '0.5'
-assert str(info['CFBundleVersion']) == '13', 'Unexpected iOS bundle build number'
+assert str(info['CFBundleVersion']) == '14', 'Unexpected iOS bundle build number'
 assert info.get('NSLocalNetworkUsageDescription')
 assert info.get('CFBundleIcons')
 binary = app / info['CFBundleExecutable']
 archs = subprocess.check_output(['lipo', '-archs', str(binary)], text=True).strip()
 assert archs == 'arm64', archs
 strings = subprocess.check_output(['strings', str(binary)], text=True)
-for marker in ('3D motion interpolation (experimental)', 'daytona.motion.picture', 'daytona-motion.csv', 'buffer_dropped_total', 'daytona.pacing.minimum_duration', 'daytona.pacing.probe', 'DaytonaIOSRumbleContext',
+for marker in ('3D motion interpolation (experimental)', 'daytona.motion.picture', 'daytona-motion.csv', 'buffer_dropped_total', 'blend_state,captured_objects,matched_objects', 'daytona.pacing.minimum_duration', 'daytona.pacing.probe', 'DaytonaIOSRumbleContext',
                'Hardware VRR not verified', 'daytona-pacing.csv',
                'Sync to display (60 fps, +4.3% speed)',
                'VRR pacing (iOS native request, experimental)'):
