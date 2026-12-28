@@ -86,13 +86,16 @@ void flushMotion(bool closing = false) {
         const auto m = static_cast<unsigned long long>(r.metadata);
         static constexpr const char *reasons[] = {"off", "scene_filter", "no_capture", "warmup", "tick_gap",
             "raster_change", "too_few_matches", "camera_consensus", "camera_jump", "rotation_cut", "ready", "phase"};
+        static constexpr const char *sceneReasons[] = {"none", "no_polygons", "multiple_windows", "low_coverage", "single_3d_scene"};
+        const auto scene = unsigned((m >> 60) & 7);
         const auto state = unsigned((m >> 36) & 15);
-        std::fprintf(motionFile, "%lld,%lld,%lld,%.9f,%u,%u,%u,%.8f,%u,%u,%u,%llu,%s,%u,%u\n",
+        std::fprintf(motionFile, "%lld,%lld,%lld,%.9f,%u,%u,%u,%.8f,%u,%u,%u,%llu,%s,%u,%u,%s\n",
             r.generation, r.picture, r.source, r.time, unsigned((m >> 32) & 1),
             unsigned((m >> 33) & 1), unsigned((m >> 34) & 1), r.fraction,
             unsigned((m >> 35) & 1), unsigned((m >> 16) & 0xffff), unsigned(m & 0xffff), dropped,
             state < sizeof(reasons)/sizeof(*reasons) ? reasons[state] : "unknown",
-            unsigned((m >> 40) & 1023), unsigned((m >> 50) & 1023));
+            unsigned((m >> 40) & 1023), unsigned((m >> 50) & 1023),
+            scene < sizeof(sceneReasons)/sizeof(*sceneReasons) ? sceneReasons[scene] : "unknown");
     }
     std::fflush(motionFile);
 }
@@ -123,7 +126,7 @@ void ios_pacing_update(SDL_Window *window, int mode, bool playing) {
             std::string motionPath = std::string(documents) + "daytona-motion.csv";
             motionFile = std::fopen(motionPath.c_str(), "w");
             if (motionFile) {
-                std::fputs("generation,picture_id,source_tick,presented_s,option_on,eligible,fresh_picture,blend_fraction,hardware_renderer,output_width,output_height,buffer_dropped_total,blend_state,captured_objects,matched_objects\n", motionFile);
+                std::fputs("generation,picture_id,source_tick,presented_s,option_on,eligible,fresh_picture,blend_fraction,hardware_renderer,output_width,output_height,buffer_dropped_total,blend_state,captured_objects,matched_objects,scene_check\n", motionFile);
                 std::fflush(motionFile);
                 @synchronized(probe) { probe->captureMotion = true; }
             }

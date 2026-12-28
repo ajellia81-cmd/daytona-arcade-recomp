@@ -27,6 +27,7 @@ edit('app/main.cpp','#include "app/pacing.h"','''#include "app/pacing.h"
 edit('app/main.cpp','    while (running) {','''#ifdef SDL_PLATFORM_IOS
     app::ArcadeMotion motion;
     bool motion_background = false;
+    unsigned motion_scene_info = 0;
 #endif
     while (running) {''')
 edit('app/main.cpp','            if (e.type == SDL_EVENT_QUIT) running = false;', '''#ifdef SDL_PLATFORM_IOS
@@ -40,14 +41,15 @@ edit('app/main.cpp','        const uint64_t now = SDL_GetTicksNS();','''        
             cfg.pace_motion && cfg.renderer == "hardware" && gpu.ok() &&
             cfg.draw_mode == 0 && pacer.pacing().mode == app::Pacing::Mode::Clock &&
             pacer.pacing().game_hz == kArcadeHz && refresh > 65;
-        if (!motion_on) motion.clear();
+        if (!motion_on) { motion.clear(); motion_scene_info=0; }
         if (game) game->board().motion_geo().capture_motion(motion_on);
 #endif''')
 edit('app/main.cpp','                game->run_frame(inputs);','''                game->run_frame(inputs);
 #ifdef SDL_PLATFORM_IOS
                 if (motion_on) {
                     auto snapshot=game->board().motion_geo().take_motion();
-                    if (game->board().video().motion_scene())
+                    const bool scene = game->board().video().motion_scene(motion_scene_info);
+                    if (scene)
                         motion.push(game->frames(),std::move(snapshot));
                     else motion.clear(app::ArcadeMotion::FilteredScene);
                 }
@@ -75,12 +77,19 @@ edit('app/main.cpp','        if (new_frame) {','''#ifdef SDL_PLATFORM_IOS
         }
 #endif
         if (new_frame) {''')
-edit('runtime/video.h','    int gpu_windows() const', '''    bool motion_scene() {
+edit('runtime/video.h','    int gpu_windows() const', '''    bool motion_scene(unsigned &info) {
         // At 4:3 screen_update skips the widescreen coverage calculation.
         // Only do this extra work when the iOS interpolation path requests it.
-        if (!gpu_polys_ || gpu_polys_->empty() || gpu_windows_ > 1) return false;
-        return margin_ ? scene() :
-            raster_.coverage_estimate(*gpu_polys_, gpu_windows_, crtc_x_, crtc_y_) >= 15;
+        const bool has_polys=gpu_polys_ && !gpu_polys_->empty();
+        const auto windows=static_cast<unsigned>(gpu_windows_);
+        if (!has_polys || windows > 1) {
+            info=has_polys ? 2u : 1u;
+            return false;
+        }
+        const int coverage=margin_ ? coverage_ :
+            raster_.coverage_estimate(*gpu_polys_, gpu_windows_, crtc_x_, crtc_y_);
+        info=coverage < 15 ? 3u : 4u;
+        return coverage >= 15;
     }\n    int gpu_windows() const''')
 edit('app/config.h','    bool pace_vrr = false;', '''#ifdef SDL_PLATFORM_IOS
     bool pace_motion = false;
@@ -99,7 +108,7 @@ edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native
                 cfg_.save();
             }
             ImGui::TextWrapped("Interpolates the 3D scene at the display cadence when above 65 Hz. Game remains at arcade speed.");
-            ImGui::TextWrapped("Build 14 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
+            ImGui::TextWrapped("Build 15 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
             if (ImGui::Checkbox("VRR pacing (iOS native request, experimental)", &cfg_.pace_vrr)) {''')
 edit('app/launcher.cpp','                if (cfg_.pace_vrr) cfg_.pace_sync_display = false;',
      '                if (cfg_.pace_vrr) cfg_.pace_sync_display = cfg_.pace_motion = false;')
@@ -121,7 +130,8 @@ edit('app/main.cpp','        SDL_SubmitGPUCommandBuffer(cmd);','''#ifdef SDL_PLA
             | (static_cast<long long>(motion_on) << 33)
             | (static_cast<long long>(motion_fresh) << 34)
             | (static_cast<long long>(hardware) << 35)
-            | (static_cast<long long>(motion.diagnostic()) << 36);
+            | (static_cast<long long>(motion.diagnostic()) << 36)
+            | (static_cast<long long>(motion_scene_info) << 60);
         SDL_SetNumberProperty(motion_props, "daytona.motion.metadata", metadata);
 #endif
         SDL_SubmitGPUCommandBuffer(cmd);''')

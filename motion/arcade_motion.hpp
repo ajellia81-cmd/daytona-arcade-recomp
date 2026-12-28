@@ -20,6 +20,11 @@ class ArcadeMotion {
         std::get<0>(k)=(x.slot - ((s.start & 0x1ffffu)/4)) & 0x7fffu;
         return k;
     }
+    static Key signature(const O& x) {
+        auto k=key(x);
+        std::get<0>(k)=0; // Draw signature without its physical slot.
+        return k;
+    }
     std::unique_ptr<S> current_;
     std::vector<O> start_, work_;
     uint64_t frame_ = 0;
@@ -58,20 +63,38 @@ public:
             }
             std::map<Key,unsigned> uses;
             for(const auto& x:next->objects) ++uses[match_key(*next,x)];
+            // First pair by exact command identity. Then recover commands
+            // shifted by a list insertion/removal, only for signatures that
+            // occur exactly once on both sides. Never guess for repeated cars.
+            std::map<Key,const O*> previous_unique;
+            std::map<Key,unsigned> next_uses;
+            for(const auto& x:current_->objects) {
+                auto [it,fresh]=previous_unique.emplace(signature(x),&x);
+                if(!fresh) it->second=nullptr;
+            }
+            for(const auto& x:next->objects) ++next_uses[signature(x)];
             motion::Snapshot a{},b{};
             start_=next->objects;
             unsigned n=0;
             for(auto& x:start_) {
                 const auto k=match_key(*next,x);
                 auto it=by_key.find(k);
-                if(it==by_key.end() || !it->second || uses[k]!=1) continue;
-                const auto& y=it->second->matrix;
-                if(!motion::finite(y) || !motion::finite(x.matrix)) continue;
+                const O* old=it!=by_key.end() && uses[k]==1 ? it->second : nullptr;
+                if(!old && next_uses[signature(x)]==1) {
+                    const auto unique=previous_unique.find(signature(x));
+                    if(unique!=previous_unique.end()) old=unique->second;
+                }
+                if(!old || !motion::finite(old->matrix) || !motion::finite(x.matrix)) continue;
+                const auto& y=old->matrix;
                 a.objects.push_back({n,0,y}); b.objects.push_back({n++,0,x.matrix});
                 x.matrix=y;
             }
             matches_=n;
-            const auto camera=n>=3 ? motion::camera_shift(a,b) : std::nullopt;
+            auto camera=n>=3 ? motion::camera_shift(a,b) : std::nullopt;
+            // Allow a small spread during turns (translation is only an
+            // approximation), only when most of the display list matched.
+            if(!camera && n>=8 && n*4>=next->objects.size()*3)
+                camera=motion::camera_shift(a,b,.35f);
             if(n<3 || n<next->objects.size()/2) status_=TooFewMatches;
             else if(!camera) status_=NoCameraConsensus;
             else if(!std::all_of(camera->begin(),camera->end(),[](float v){return std::abs(v)<=8.f;}))

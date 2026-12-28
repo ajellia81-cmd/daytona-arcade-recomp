@@ -26,9 +26,32 @@ int main(){
     assert(!m.picture(*geo,1) && state()==M::InvalidPhase);
     m.push(3,snapshot(30)); assert(state()==M::CameraJump && !m.picture(*geo,.5));
     auto mismatch=snapshot(31,0x4000);
-    for(auto &object:mismatch->objects) ++object.model;
+    for(auto &object:mismatch->objects) object.model+=100;
     m.push(4,std::move(mismatch)); assert(state()==M::TooFewMatches && !m.picture(*geo,.5));
     m.push(5,nullptr); assert(state()==M::NoCapture);
     m.clear(M::FilteredScene); assert(state()==M::FilteredScene);
+    m.push(1,snapshot(0));
+    auto shifted=snapshot(2,0x4000);
+    for(auto &object:shifted->objects) object.slot+=20;
+    m.push(2,std::move(shifted)); assert(state()==M::Ready);
+    m.clear();
+    auto duplicate=snapshot(0);
+    auto duplicate_next=snapshot(1);
+    for(auto *s:{duplicate.get(),duplicate_next.get()}) for(auto &o:s->objects) o.model=17;
+    for(auto &o:duplicate_next->objects) o.slot+=30;
+    m.push(1,std::move(duplicate));m.push(2,std::move(duplicate_next));
+    assert(state()==M::TooFewMatches);
+    m.clear();
+    auto wide_a=snapshot(0), wide_b=snapshot(0);
+    for(unsigned i=4;i<9;++i) {
+        wide_a->objects.push_back(wide_a->objects[0]);
+        wide_b->objects.push_back(wide_b->objects[0]);
+        for(auto *s:{wide_a.get(),wide_b.get()}) {
+            s->objects.back().slot=i+1;s->objects.back().model=i;
+        }
+    }
+    for(unsigned i=0;i<9;++i) wide_b->objects[i].matrix[9]=2.f+(int(i)-4)*.07f;
+    m.push(1,std::move(wide_a));m.push(2,std::move(wide_b));
+    assert(state()==M::Ready);
     std::puts("Pairing: continuity, cut, skipped tick, reset, relocation and status passed");
 }

@@ -40,7 +40,7 @@ inline std::optional<size_t> unique(const std::vector<Object>& v,const Object& x
 }
 using Shift = std::array<float,3>;
 // A consensus translation is useful only when independent unique anchors agree.
-inline std::optional<Shift> camera_shift(const Snapshot& a,const Snapshot& b) {
+inline std::optional<Shift> camera_shift(const Snapshot& a,const Snapshot& b,float tolerance=.1f) {
     std::vector<Shift> candidates;
     for(const auto& x:b.objects) {
         auto p=unique(a.objects,x);
@@ -62,7 +62,7 @@ inline std::optional<Shift> camera_shift(const Snapshot& a,const Snapshot& b) {
     for(const auto& c:candidates) {
         float error=0;
         for(size_t k=0;k<3;++k) error=std::max(error,std::abs(c[k]-median[k]));
-        agrees+=error<=0.1f;
+        agrees+=error<=tolerance;
     }
     return agrees>candidates.size()/2 ? std::optional<Shift>(median) : std::nullopt;
 }
