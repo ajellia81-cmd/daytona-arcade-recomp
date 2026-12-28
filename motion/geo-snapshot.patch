@@ -137,7 +137,7 @@
  	// if count == 0 then rolls over to max size
  	// Virtual On & Gunblade NY
  	if (obc == 0)
-@@ -2219,8 +2247,75 @@
+@@ -2219,8 +2247,82 @@
  	return input;
  }
  
@@ -171,7 +171,14 @@
 +        if (replay_keys[j].ordinal!=key.ordinal || !key.unclipped || !replay_keys[j].unclipped ||
 +            a.num_vertices!=b.num_vertices || a.num_vertices<3 || a.num_vertices>8 ||
 +            a.window!=b.window || a.reverse!=b.reverse ||
-+            !std::equal(std::begin(a.texheader),std::end(a.texheader),std::begin(b.texheader))) continue;
++            !std::equal(std::begin(a.texheader),std::end(a.texheader),std::begin(b.texheader)) ||
++            !std::equal(std::begin(a.viewport),std::end(a.viewport),std::begin(b.viewport)) ||
++            !std::equal(std::begin(a.center),std::end(a.center),std::begin(b.center))) continue;
++        const auto good=[](const GeoVertex &v) {
++            return std::isfinite(v.x) && std::isfinite(v.y) && v.p[0]>0 &&
++                std::isfinite(v.p[0]) && std::isfinite(v.p[1]) && std::isfinite(v.p[2]);
++        };
++        if (!std::all_of(b.v,b.v+b.num_vertices,good)) continue;
 +        for (unsigned k=0;k<a.num_vertices;++k) result[i].v[k]=b.v[k];
 +    }
 +    return result;

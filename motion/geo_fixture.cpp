@@ -32,7 +32,7 @@ int main() {
     rt::GeoPoly road{}, shadow{}, edge{}, missing{}, sky{};
     for (auto *poly : {&road, &shadow, &edge, &missing, &sky}) {
         poly->num_vertices=3;
-        for (int j=0;j<3;++j) poly->v[j]={};
+        for (int j=0;j<3;++j) { poly->v[j]={}; poly->v[j].p[0]=1; }
     }
     road.z=300; shadow.z=299; shadow.texheader[0]=0x8000;
     edge.z=200; missing.z=180; sky.z=900;
@@ -49,5 +49,10 @@ int main() {
     assert(fixed[0].v[0].x==1 && fixed[1].v[0].x==2);
     assert(fixed[2].v[0].x==0 && fixed[3].z==180 && fixed[4].v[0].x==0);
     assert(fixed[1].texheader[0]==0x8000);
+    road_blend.center[0]=5;
+    shadow_blend.v[0].p[0]=0;
+    fixed=rt::Geo::motion_geometry({road,shadow,edge,missing,sky},native_keys,
+                                   {extra,road_blend,shadow_blend,edge_blend,sky_blend},replay_keys);
+    assert(fixed[0].v[0].x==0 && fixed[1].v[0].x==0);
     std::puts("Actual arcade Geo: jump, object aliases, matrix/translation, isolated replay and OFF passed");
 }
