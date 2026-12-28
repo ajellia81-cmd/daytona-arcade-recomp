@@ -1,7 +1,7 @@
 name: Automatic hosted runner retry
 on:
   workflow_run:
-    workflows: ["Daytona iOS build 14 (private delivery)", "Daytona iOS build 15 (private delivery)", "Daytona iOS build 16 (private delivery)"]
+    workflows: ["Daytona iOS build 14 (private delivery)", "Daytona iOS build 15 (private delivery)", "Daytona iOS build 16 (private delivery)", "Daytona iOS build 17 (private delivery)"]
     types: [completed]
     branches: ["feature/ios-motion-build12"]
   workflow_dispatch:
