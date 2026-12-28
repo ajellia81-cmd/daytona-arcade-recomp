@@ -27,5 +27,27 @@ int main() {
     owner->capture_motion(false);
     owner->parse(0);
     assert(!owner->take_motion());
+    // A coplanar overlay must not change depth order or disappear just
+    // because the blended decode culled/reordered an adjacent primitive.
+    rt::GeoPoly road{}, shadow{}, edge{}, missing{}, sky{};
+    for (auto *poly : {&road, &shadow, &edge, &missing, &sky}) {
+        poly->num_vertices=3;
+        for (int j=0;j<3;++j) poly->v[j]={};
+    }
+    road.z=300; shadow.z=299; shadow.texheader[0]=0x8000;
+    edge.z=200; missing.z=180; sky.z=900;
+    auto road_blend=road, shadow_blend=shadow, edge_blend=edge, extra=sky, sky_blend=sky;
+    road_blend.z=280; shadow_blend.z=301; shadow_blend.luma=99;
+    road_blend.v[0].x=1; shadow_blend.v[0].x=2; edge_blend.v[0].x=3; sky_blend.v[0].x=4;
+    sky_blend.texheader[3]=1;
+    using Key=rt::Geo::MotionPrimitive;
+    const std::array<Key,5> native_keys{{{1,true},{2,true},{3,true},{4,true},{5,true}}};
+    const std::array<Key,5> replay_keys{{{0,true},{1,true},{2,true},{3,false},{5,true}}};
+    auto fixed=rt::Geo::motion_geometry({road,shadow,edge,missing,sky},native_keys,
+                                       {extra,road_blend,shadow_blend,edge_blend,sky_blend},replay_keys);
+    assert(fixed.size()==5 && fixed[0].z==300 && fixed[1].z==299 && fixed[1].luma==0);
+    assert(fixed[0].v[0].x==1 && fixed[1].v[0].x==2);
+    assert(fixed[2].v[0].x==0 && fixed[3].z==180 && fixed[4].v[0].x==0);
+    assert(fixed[1].texheader[0]==0x8000);
     std::puts("Actual arcade Geo: jump, object aliases, matrix/translation, isolated replay and OFF passed");
 }

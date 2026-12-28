@@ -10,7 +10,7 @@
  
  namespace rt {
  
-@@ -162,6 +165,16 @@
+@@ -162,6 +165,23 @@
      // read_start (the geometrizer's read-start register).
      void parse(uint32_t read_start);
  
@@ -18,7 +18,14 @@
 +        uint32_t slot, opcode, texture_points, texture_header, model, count, mode;
 +        std::array<float,12> matrix;
 +    };
++    struct MotionPrimitive {
++        uint32_t ordinal; // pre-cull index in the decoded display list
++        bool unclipped;
++    };
 +    struct MotionSnapshot;
++    static std::vector<GeoPoly> motion_geometry(const std::vector<GeoPoly> &native,
++        std::span<const MotionPrimitive> native_keys, const std::vector<GeoPoly> &replay,
++        std::span<const MotionPrimitive> replay_keys);
 +    void capture_motion(bool enabled) { capture_motion_ = enabled; if (!enabled) motion_.reset(); }
 +    std::unique_ptr<MotionSnapshot> take_motion() { return std::move(motion_); }
 +    // Synchronous replay: immutable ROM backing belongs to the source Geo.
@@ -27,7 +34,7 @@
      // This frame's output.
      std::vector<GeoPoly> polys;       // kept polygons, in the order added
      std::vector<uint32_t> pushed;     // every word handed to the rasterizer
-@@ -222,6 +235,15 @@
+@@ -222,6 +242,16 @@
          uint32_t polygon_ram1[0x8000] = {};
      };
  
@@ -38,12 +45,13 @@
 +        uint32_t start;
 +        int wide_margin;
 +        std::vector<MotionObject> objects;
++        std::vector<MotionPrimitive> kept;
 +    };
 +
      int windows() const { return raster_.cur_window; } // after parse: the last window used
      void zclip_w(uint32_t data) { raster_.master_z_clip = uint8_t(data); } // model2_3d_zclip_w
      // Widescreen (enhancement, 0 = off): a full-width viewport's left and right
-@@ -230,6 +252,11 @@
+@@ -230,6 +260,13 @@
      void set_wide_margin(int pixels) { wide_margin_ = pixels; }
  
  private:
@@ -52,12 +60,47 @@
 +    std::unique_ptr<MotionSnapshot> motion_;
 +    std::span<const MotionObject> overrides_;
 +    size_t override_at_ = 0;
++    uint32_t motion_primitive_ = 0;
++    std::vector<MotionPrimitive> *motion_replay_keys_ = nullptr;
      int wide_margin_ = 0;
      std::vector<uint32_t> polygon_rom_;
      std::vector<uint16_t> texture_rom_;
 --- a/src/runtime/geo.cpp
 +++ b/src/runtime/geo.cpp
-@@ -1580,6 +1580,7 @@
+@@ -321,6 +321,8 @@
+ 	float min_z, max_z;
+ 
+ 	static_assert(NumVerts == 3 || NumVerts == 4, "Polygon must have 3 or 4 vertices");
++    auto *motion_keys=motion_ ? &motion_->kept : motion_replay_keys_;
++    const uint32_t ordinal=motion_keys ? motion_primitive_++ : 0;
+ 
+ 	/* extract P0(n-1) */
+ 	object.v[1].x = u2f(raster->command_buffer[2] << 8);
+@@ -489,6 +491,7 @@
+ 			verts_in[i] = object.v[i];
+ 
+ 		clipped_verts = NumVerts;
++        bool motion_unclipped = true;
+ 
+ 		/* do clipping */
+ 		for (int i = 0; i < 4 && clipped_verts; i++)
+@@ -499,6 +502,7 @@
+ 			if (polygon_inside_plane(verts_in, clipped_verts, clip_plane))
+ 				continue;
+ 			clipped_verts = clip_polygon(verts_in, clipped_verts, verts_out, clip_plane);
++            motion_unclipped = false;
+ 			std::swap(verts_in, verts_out);
+ 		}
+ 
+@@ -512,6 +516,7 @@
+ 			if (raster->poly_list_index >= 32768) // MAME MAX_POLYGONS
+ 				throw GeoFatal("SEGA 3D: Max polygon limit exceeded");
+ 			polys.emplace_back();
++            if (motion_keys) motion_keys->push_back({ordinal,motion_unclipped});
+ 			GeoPoly *poly = &polys.back();
+ 			poly->reverse = raster->reverse;
+ 
+@@ -1580,6 +1585,7 @@
  GeoPtr Geo::geo_object_data(geo_state *geo, uint32_t opcode, GeoPtr input)
  {
  	raster_state *raster = geo->raster;
@@ -65,7 +108,7 @@
  	uint32_t  tpa = *input++;     /* Texture Point Address */
  	uint32_t  tha = *input++;     /* Texture Header Address */
  	uint32_t  oba = *input++;     /* Object Address */
-@@ -1626,6 +1627,28 @@
+@@ -1626,6 +1632,28 @@
  		obp = GeoPtr{geo->polygon_ram0, 0x8000, oba & 0x7fff};
  	}
  
@@ -94,7 +137,7 @@
  	// if count == 0 then rolls over to max size
  	// Virtual On & Gunblade NY
  	if (obc == 0)
-@@ -2219,8 +2242,46 @@
+@@ -2219,8 +2247,75 @@
  	return input;
  }
  
@@ -110,13 +153,40 @@
 +#endif
 +}
 +
++// Keep Model 2's native polygon visibility, painter order, material and
++// lighting. Only substitute vertices for a decoded primitive present in both
++// passes with no clipping. Holding a native polygon is safer than guessing a
++// vertex correspondence or letting a coplanar decal reorder against the track.
++std::vector<GeoPoly> Geo::motion_geometry(const std::vector<GeoPoly> &native,
++        std::span<const MotionPrimitive> native_keys, const std::vector<GeoPoly> &replay,
++        std::span<const MotionPrimitive> replay_keys) {
++    auto result=native;
++    if (native_keys.size()!=native.size() || replay_keys.size()!=replay.size()) return result;
++    size_t j=0;
++    for (size_t i=0;i<native.size();++i) {
++        const auto key=native_keys[i];
++        while (j<replay.size() && replay_keys[j].ordinal<key.ordinal) ++j;
++        if (j==replay.size()) break;
++        const auto &a=native[i], &b=replay[j];
++        if (replay_keys[j].ordinal!=key.ordinal || !key.unclipped || !replay_keys[j].unclipped ||
++            a.num_vertices!=b.num_vertices || a.num_vertices<3 || a.num_vertices>8 ||
++            a.window!=b.window || a.reverse!=b.reverse ||
++            !std::equal(std::begin(a.texheader),std::end(a.texheader),std::begin(b.texheader))) continue;
++        for (unsigned k=0;k<a.num_vertices;++k) result[i].v[k]=b.v[k];
++    }
++    return result;
++}
++
 +std::vector<GeoPoly> Geo::replay_motion(const MotionSnapshot &snapshot,
 +                                       std::span<const MotionObject> overrides) const {
 +    auto scratch = std::make_unique<MotionSnapshot>(snapshot);
 +    auto renderer = std::unique_ptr<Geo>(new Geo(*this, *scratch));
 +    renderer->overrides_ = overrides;
++    std::vector<MotionPrimitive> replay_keys;
++    replay_keys.reserve(snapshot.kept.size());
++    renderer->motion_replay_keys_=&replay_keys;
 +    renderer->parse(scratch->start);
-+    return std::move(renderer->polys);
++    return motion_geometry(polys,snapshot.kept,renderer->polys,replay_keys);
 +}
 +
  void Geo::parse(uint32_t read_start)
@@ -136,8 +206,10 @@
 +        motion_->start = read_start;
 +        motion_->wide_margin = wide_margin_;
 +        motion_->objects.clear();
++        motion_->kept.clear();
 +    }
 +    override_at_ = 0;
++    motion_primitive_ = 0;
  	uint32_t  address = (read_start & 0x1ffff)/4;
  	GeoPtr input = buf(address);
  	uint32_t  opcode;

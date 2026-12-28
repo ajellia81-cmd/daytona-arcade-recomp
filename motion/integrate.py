@@ -108,7 +108,7 @@ edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native
                 cfg_.save();
             }
             ImGui::TextWrapped("Interpolates the 3D scene at the display cadence when above 65 Hz. Game remains at arcade speed.");
-            ImGui::TextWrapped("Build 15 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
+            ImGui::TextWrapped("Build 16 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
             if (ImGui::Checkbox("VRR pacing (iOS native request, experimental)", &cfg_.pace_vrr)) {''')
 edit('app/launcher.cpp','                if (cfg_.pace_vrr) cfg_.pace_sync_display = false;',
      '                if (cfg_.pace_vrr) cfg_.pace_sync_display = cfg_.pace_motion = false;')
