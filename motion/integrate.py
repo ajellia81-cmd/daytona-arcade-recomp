@@ -73,7 +73,11 @@ edit('app/main.cpp','                game->run_frame(inputs);','''              
 #endif''')
 edit('app/main.cpp','        if (new_frame && hardware) {','''#ifdef SDL_PLATFORM_IOS
         std::optional<std::vector<rt::GeoPoly>> motion_polys;
-        if (motion_on) motion_polys=motion.picture(game->board().motion_geo(),float(pacer.clock_fraction()));
+        if (motion_on) {
+            const auto &video=game->board().video();
+            const int hud_z=video.gpu_hud_shift() ? video.raster().hud_z() : -1;
+            motion_polys=motion.picture(game->board().motion_geo(),float(pacer.clock_fraction()),hud_z);
+        }
         struct RestorePolys {
             rt::Video *video=nullptr;
             ~RestorePolys() { if(video) video->set_render_polys(nullptr); }
@@ -125,7 +129,7 @@ edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native
                 cfg_.save();
             }
             ImGui::TextWrapped("Interpolates the 3D scene at the display cadence when above 65 Hz. Game remains at arcade speed.");
-            ImGui::TextWrapped("Build 16 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
+            ImGui::TextWrapped("Build 17 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
             if (ImGui::Checkbox("VRR pacing (iOS native request, experimental)", &cfg_.pace_vrr)) {''')
 edit('app/launcher.cpp','                if (cfg_.pace_vrr) cfg_.pace_sync_display = false;',
      '                if (cfg_.pace_vrr) cfg_.pace_sync_display = cfg_.pace_motion = false;')

@@ -10,7 +10,7 @@
  
  namespace rt {
  
-@@ -162,6 +165,23 @@
+@@ -162,6 +165,28 @@
      // read_start (the geometrizer's read-start register).
      void parse(uint32_t read_start);
  
@@ -21,20 +21,25 @@
 +    struct MotionPrimitive {
 +        uint32_t ordinal; // pre-cull index in the decoded display list
 +        bool unclipped;
++        // Original corners of a clipped polygon, before clipping replaces
++        // endpoints. Used to keep neighboring polygons on the same seam.
++        uint8_t clipped_corners = 0;
++        std::array<GeoVertex,4> corners{};
 +    };
++    enum MotionAudit : unsigned { SeamPinned=1, SeamConflict=2, GeometryFallback=4, CheckerMoved=8 };
 +    struct MotionSnapshot;
 +    static std::vector<GeoPoly> motion_geometry(const std::vector<GeoPoly> &native,
 +        std::span<const MotionPrimitive> native_keys, const std::vector<GeoPoly> &replay,
-+        std::span<const MotionPrimitive> replay_keys);
++        std::span<const MotionPrimitive> replay_keys, unsigned *audit=nullptr, int native_hud_z=-1);
 +    void capture_motion(bool enabled) { capture_motion_ = enabled; if (!enabled) motion_.reset(); }
 +    std::unique_ptr<MotionSnapshot> take_motion() { return std::move(motion_); }
 +    // Synchronous replay: immutable ROM backing belongs to the source Geo.
-+    std::vector<GeoPoly> replay_motion(const MotionSnapshot &, std::span<const MotionObject>) const;
++    std::vector<GeoPoly> replay_motion(const MotionSnapshot &, std::span<const MotionObject>, unsigned *audit=nullptr, int native_hud_z=-1) const;
 +
      // This frame's output.
      std::vector<GeoPoly> polys;       // kept polygons, in the order added
      std::vector<uint32_t> pushed;     // every word handed to the rasterizer
-@@ -222,6 +242,16 @@
+@@ -222,6 +247,16 @@
          uint32_t polygon_ram1[0x8000] = {};
      };
  
@@ -51,7 +56,7 @@
      int windows() const { return raster_.cur_window; } // after parse: the last window used
      void zclip_w(uint32_t data) { raster_.master_z_clip = uint8_t(data); } // model2_3d_zclip_w
      // Widescreen (enhancement, 0 = off): a full-width viewport's left and right
-@@ -230,6 +260,13 @@
+@@ -230,6 +265,13 @@
      void set_wide_margin(int pixels) { wide_margin_ = pixels; }
  
  private:
@@ -67,7 +72,15 @@
      std::vector<uint16_t> texture_rom_;
 --- a/src/runtime/geo.cpp
 +++ b/src/runtime/geo.cpp
-@@ -321,6 +321,8 @@
+@@ -16,6 +16,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
++#include <unordered_map>
+ #include "compat/bit_cast.h"
+ namespace rt {
+ 
+@@ -321,6 +322,8 @@
  	float min_z, max_z;
  
  	static_assert(NumVerts == 3 || NumVerts == 4, "Polygon must have 3 or 4 vertices");
@@ -76,7 +89,7 @@
  
  	/* extract P0(n-1) */
  	object.v[1].x = u2f(raster->command_buffer[2] << 8);
-@@ -489,6 +491,7 @@
+@@ -489,6 +492,7 @@
  			verts_in[i] = object.v[i];
  
  		clipped_verts = NumVerts;
@@ -84,7 +97,7 @@
  
  		/* do clipping */
  		for (int i = 0; i < 4 && clipped_verts; i++)
-@@ -499,6 +502,7 @@
+@@ -499,6 +503,7 @@
  			if (polygon_inside_plane(verts_in, clipped_verts, clip_plane))
  				continue;
  			clipped_verts = clip_polygon(verts_in, clipped_verts, verts_out, clip_plane);
@@ -92,15 +105,21 @@
  			std::swap(verts_in, verts_out);
  		}
  
-@@ -512,6 +516,7 @@
+@@ -512,6 +517,13 @@
  			if (raster->poly_list_index >= 32768) // MAME MAX_POLYGONS
  				throw GeoFatal("SEGA 3D: Max polygon limit exceeded");
  			polys.emplace_back();
-+            if (motion_keys) motion_keys->push_back({ordinal,motion_unclipped});
++            if (motion_keys) {
++                auto &key = motion_keys->emplace_back(MotionPrimitive{ordinal,motion_unclipped});
++                if (!motion_unclipped) {
++                    key.clipped_corners = NumVerts;
++                    std::copy_n(object.v, NumVerts, key.corners.begin());
++                }
++            }
  			GeoPoly *poly = &polys.back();
  			poly->reverse = raster->reverse;
  
-@@ -1580,6 +1585,7 @@
+@@ -1580,6 +1592,7 @@
  GeoPtr Geo::geo_object_data(geo_state *geo, uint32_t opcode, GeoPtr input)
  {
  	raster_state *raster = geo->raster;
@@ -108,7 +127,7 @@
  	uint32_t  tpa = *input++;     /* Texture Point Address */
  	uint32_t  tha = *input++;     /* Texture Header Address */
  	uint32_t  oba = *input++;     /* Object Address */
-@@ -1626,6 +1632,28 @@
+@@ -1626,6 +1639,28 @@
  		obp = GeoPtr{geo->polygon_ram0, 0x8000, oba & 0x7fff};
  	}
  
@@ -137,7 +156,7 @@
  	// if count == 0 then rolls over to max size
  	// Virtual On & Gunblade NY
  	if (obc == 0)
-@@ -2219,8 +2247,82 @@
+@@ -2219,8 +2254,159 @@
  	return input;
  }
  
@@ -159,33 +178,110 @@
 +// vertex correspondence or letting a coplanar decal reorder against the track.
 +std::vector<GeoPoly> Geo::motion_geometry(const std::vector<GeoPoly> &native,
 +        std::span<const MotionPrimitive> native_keys, const std::vector<GeoPoly> &replay,
-+        std::span<const MotionPrimitive> replay_keys) {
++        std::span<const MotionPrimitive> replay_keys, unsigned *audit, int native_hud_z) {
 +    auto result=native;
-+    if (native_keys.size()!=native.size() || replay_keys.size()!=replay.size()) return result;
++    unsigned flags=0;
++    if (audit) *audit=0;
++    if (native_keys.size()!=native.size() || replay_keys.size()!=replay.size()) {
++        if (audit) *audit=GeometryFallback;
++        return result;
++    }
++    const auto good=[](const GeoVertex &v) {
++        return std::isfinite(v.x) && std::isfinite(v.y) && v.p[0]>0 &&
++            std::isfinite(v.p[0]) && std::isfinite(v.p[1]) && std::isfinite(v.p[2]);
++    };
++    struct Corner {
++        uint32_t x,y,z,center,window;
++        bool operator==(const Corner &) const = default;
++    };
++    struct Hash {
++        size_t operator()(const Corner &v) const {
++            size_t h=v.x;
++            for (auto part : {v.y,v.z,v.center,v.window})
++                h ^= size_t(part)+0x9e3779b9u+(h<<6)+(h>>2);
++            return h;
++        }
++    };
++    auto corner=[](const GeoPoly& p, const GeoVertex& v) {
++        auto bits=[](float f) { return f==0.f ? 0u : f2u(f); };
++        return Corner{bits(v.x),bits(v.y),bits(v.p[0]),
++            uint32_t(uint16_t(p.center[0]))<<16 | uint16_t(p.center[1]),p.window};
++    };
++    struct Proposal { Corner destination{}; bool seen=false, pin=false; };
++    std::unordered_map<Corner,Proposal,Hash> proposals;
++    proposals.reserve(native.size()*2);
++    std::vector<const GeoPoly*> replacement(native.size(),nullptr);
 +    size_t j=0;
 +    for (size_t i=0;i<native.size();++i) {
-+        const auto key=native_keys[i];
++        const auto &key=native_keys[i];
 +        while (j<replay.size() && replay_keys[j].ordinal<key.ordinal) ++j;
-+        if (j==replay.size()) break;
-+        const auto &a=native[i], &b=replay[j];
-+        if (replay_keys[j].ordinal!=key.ordinal || !key.unclipped || !replay_keys[j].unclipped ||
-+            a.num_vertices!=b.num_vertices || a.num_vertices<3 || a.num_vertices>8 ||
-+            a.window!=b.window || a.reverse!=b.reverse ||
-+            !std::equal(std::begin(a.texheader),std::end(a.texheader),std::begin(b.texheader)) ||
-+            !std::equal(std::begin(a.viewport),std::end(a.viewport),std::begin(b.viewport)) ||
-+            !std::equal(std::begin(a.center),std::end(a.center),std::begin(b.center))) continue;
-+        const auto good=[](const GeoVertex &v) {
-+            return std::isfinite(v.x) && std::isfinite(v.y) && v.p[0]>0 &&
-+                std::isfinite(v.p[0]) && std::isfinite(v.p[1]) && std::isfinite(v.p[2]);
-+        };
-+        if (!std::all_of(b.v,b.v+b.num_vertices,good)) continue;
-+        for (unsigned k=0;k<a.num_vertices;++k) result[i].v[k]=b.v[k];
++        const auto &a=native[i];
++        if (a.num_vertices<3 || a.num_vertices>8) continue;
++        const GeoPoly *chosen=nullptr;
++        if (j<replay.size()) {
++            const auto &b=replay[j];
++            if (a.z!=native_hud_z && replay_keys[j].ordinal==key.ordinal && key.unclipped && replay_keys[j].unclipped &&
++                a.num_vertices==b.num_vertices && a.window==b.window && a.reverse==b.reverse &&
++                std::equal(std::begin(a.texheader),std::end(a.texheader),std::begin(b.texheader)) &&
++                std::equal(std::begin(a.viewport),std::end(a.viewport),std::begin(b.viewport)) &&
++                std::equal(std::begin(a.center),std::end(a.center),std::begin(b.center)) &&
++                std::all_of(a.v,a.v+a.num_vertices,good) &&
++                std::all_of(b.v,b.v+b.num_vertices,good)) chosen=&b;
++        }
++        replacement[i]=chosen;
++        for (unsigned k=0;k<a.num_vertices;++k) {
++            if (!good(a.v[k])) continue;
++            auto &p=proposals[corner(a,a.v[k])];
++            if (!chosen) { p.pin=true; continue; }
++            const auto dst=corner(a,chosen->v[k]);
++            if (p.seen && p.destination!=dst) { p.pin=true; flags|=SeamConflict; }
++            p.seen=true;
++            p.destination=dst;
++        }
++        for (unsigned k=0;k<std::min<unsigned>(key.clipped_corners,4);++k) {
++            const auto &v=key.corners[k];
++            if (good(v)) proposals[corner(a,v)].pin=true;
++        }
 +    }
++    const auto area=[](const GeoVertex& a,const GeoVertex& b,const GeoVertex& c) {
++        const double ax=double(a.x)/a.p[0], ay=double(a.y)/a.p[0];
++        const double bx=double(b.x)/b.p[0], by=double(b.y)/b.p[0];
++        const double cx=double(c.x)/c.p[0], cy=double(c.y)/c.p[0];
++        return (bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
++    };
++    for (size_t i=0;i<native.size();++i) {
++        if (!replacement[i]) continue;
++        const auto &a=native[i], &b=*replacement[i];
++        auto &out=result[i];
++        bool pinned=false, moved=false;
++        for (unsigned k=0;k<a.num_vertices;++k) {
++            if (!proposals.at(corner(a,a.v[k])).pin) {
++                out.v[k]=b.v[k];
++                moved |= corner(a,a.v[k])!=corner(a,b.v[k]);
++            } else {
++                pinned=true;
++                if (corner(a,a.v[k])!=corner(a,b.v[k])) flags|=SeamPinned;
++            }
++        }
++        if (moved && (a.texheader[0]&0x8000u)) flags|=CheckerMoved;
++        if (pinned && moved) for (unsigned k=1;k+1<a.num_vertices;++k) {
++            const double before=area(a.v[0],a.v[k],a.v[k+1]);
++            const double after=area(out.v[0],out.v[k],out.v[k+1]);
++            // Roll back the whole picture if pinning folds a triangle. Rolling
++            // back only one polygon would reopen seams on its other edges.
++            if (!std::isfinite(after) ||
++                (before==0 ? after!=0 : before*after<=0)) {
++                if (audit) *audit=(flags&~CheckerMoved)|GeometryFallback;
++                return native;
++            }
++        }
++    }
++    if (audit) *audit=flags;
 +    return result;
 +}
 +
 +std::vector<GeoPoly> Geo::replay_motion(const MotionSnapshot &snapshot,
-+                                       std::span<const MotionObject> overrides) const {
++                                       std::span<const MotionObject> overrides, unsigned *audit, int native_hud_z) const {
 +    auto scratch = std::make_unique<MotionSnapshot>(snapshot);
 +    auto renderer = std::unique_ptr<Geo>(new Geo(*this, *scratch));
 +    renderer->overrides_ = overrides;
@@ -193,7 +289,7 @@
 +    replay_keys.reserve(snapshot.kept.size());
 +    renderer->motion_replay_keys_=&replay_keys;
 +    renderer->parse(scratch->start);
-+    return motion_geometry(polys,snapshot.kept,renderer->polys,replay_keys);
++    return motion_geometry(polys,snapshot.kept,renderer->polys,replay_keys,audit,native_hud_z);
 +}
 +
  void Geo::parse(uint32_t read_start)

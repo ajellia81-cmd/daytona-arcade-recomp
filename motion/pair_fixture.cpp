@@ -22,7 +22,7 @@ int main(){
     const auto state=[&] { return m.diagnostic() & 15; };
     m.push(1,snapshot(0)); assert(state()==M::Warmup);
     m.push(2,snapshot(2,0x4000)); assert(state()==M::Ready && m.picture(*geo,.5));
-    assert(((m.diagnostic() >> 14) & 1023)==4);
+    assert(((m.diagnostic() >> 12) & 255)==4);
     assert(!m.picture(*geo,1) && state()==M::InvalidPhase);
     m.push(3,snapshot(30)); assert(state()==M::CameraJump && !m.picture(*geo,.5));
     auto mismatch=snapshot(31,0x4000);

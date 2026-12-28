@@ -34,15 +34,15 @@ public:
         TooFewMatches, NoCameraConsensus, CameraJump, RotationCut, Ready, InvalidPhase };
 private:
     Status status_ = Warmup;
-    unsigned objects_ = 0, matches_ = 0;
+    unsigned objects_ = 0, matches_ = 0, audit_ = 0;
 public:
     void clear(Status why=Off) {
         current_.reset(); start_.clear(); work_.clear(); valid_=false;
-        status_=why; objects_=matches_=0;
+        status_=why; objects_=matches_=audit_=0;
     }
     uint64_t diagnostic() const {
-        return unsigned(status_) | (uint64_t(std::min(objects_,1023u)) << 4)
-            | (uint64_t(std::min(matches_,1023u)) << 14);
+        return unsigned(status_) | (uint64_t(std::min(objects_,255u)) << 4)
+            | (uint64_t(std::min(matches_,255u)) << 12) | (uint64_t(audit_ & 15u) << 20);
     }
     void push(uint64_t frame, std::unique_ptr<S> next) {
         valid_=false;
@@ -124,14 +124,17 @@ public:
         current_=std::move(next);
         frame_=frame;
     }
-    std::optional<std::vector<rt::GeoPoly>> picture(const rt::Geo& geo,float t) {
+    std::optional<std::vector<rt::GeoPoly>> picture(const rt::Geo& geo,float t,int native_hud_z=-1) {
+        audit_=0;
         if(!valid_) return {};
         if(!std::isfinite(t) || t<0 || t>=1) { status_=InvalidPhase; return {}; }
         status_=Ready;
         work_=current_->objects;
         for(size_t i=0;i<work_.size();++i)
             work_[i].matrix=motion::interpolate(start_[i].matrix,work_[i].matrix,t);
-        return geo.replay_motion(*current_,work_);
+        auto polys=geo.replay_motion(*current_,work_,&audit_,native_hud_z);
+        if (audit_ & rt::Geo::GeometryFallback) return {};
+        return polys;
     }
 };
 }
