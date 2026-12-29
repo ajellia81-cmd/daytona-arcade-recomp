@@ -8,7 +8,7 @@ def edit(file,old,new):
     s=p.read_text()
     assert s.count(old)==1,(file,old,s.count(old))
     p.write_text(s.replace(old,new))
-for f in ('motion.hpp','arcade_motion.hpp'):
+for f in ('motion.hpp','arcade_motion.hpp','fps_counter.hpp'):
     (root/'src/app'/f).write_bytes((here/f).read_bytes())
 edit('runtime/m2_board.h','    Video &video() { return *video_; }','    Video &video() { return *video_; }\n    Geo &motion_geo() { return *geo_; }')
 edit('runtime/video.h','    const std::vector<GeoPoly> &gpu_polys() const;', '''    const std::vector<GeoPoly> &gpu_polys() const;
@@ -114,14 +114,17 @@ edit('runtime/video.h','    int gpu_windows() const', '''    bool motion_scene(u
     }\n    int gpu_windows() const''')
 edit('app/config.h','    bool pace_vrr = false;', '''#ifdef SDL_PLATFORM_IOS
     bool pace_motion = false;
+    bool show_fps = false;
 #endif
     bool pace_vrr = false;''')
 edit('app/config.cpp','        else if (k == "pace_vrr") pace_vrr = v == "1";','''#ifdef SDL_PLATFORM_IOS
         else if (k == "pace_motion") pace_motion = v == "1";
+        else if (k == "show_fps") show_fps = v == "1";
 #endif
         else if (k == "pace_vrr") pace_vrr = v == "1";''')
 edit('app/config.cpp','    f << "pace_vrr=" << (pace_vrr ? 1 : 0) << "\\n";','''#ifdef SDL_PLATFORM_IOS
     f << "pace_motion=" << (pace_motion ? 1 : 0) << "\\n";
+    f << "show_fps=" << (show_fps ? 1 : 0) << "\\n";
 #endif
     f << "pace_vrr=" << (pace_vrr ? 1 : 0) << "\\n";''')
 edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native request, experimental)", &cfg_.pace_vrr)) {','''            if (ImGui::Checkbox("3D motion interpolation (experimental)", &cfg_.pace_motion)) {
@@ -129,12 +132,18 @@ edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native
                 cfg_.save();
             }
             ImGui::TextWrapped("Interpolates the 3D scene at the display cadence when above 65 Hz. Game remains at arcade speed.");
-            ImGui::TextWrapped("Build 17 frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
+            if (ImGui::Checkbox("Show FPS counter", &cfg_.show_fps)) cfg_.save();
+            ImGui::TextWrapped("Output counts display presentations. New counts newly drawn game frames. Blended counts new frames using motion interpolation.");
+            ImGui::TextWrapped("Frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");
             if (ImGui::Checkbox("VRR pacing (iOS native request, experimental)", &cfg_.pace_vrr)) {''')
 edit('app/launcher.cpp','                if (cfg_.pace_vrr) cfg_.pace_sync_display = false;',
      '                if (cfg_.pace_vrr) cfg_.pace_sync_display = cfg_.pace_motion = false;')
 edit('app/launcher.cpp','                if (cfg_.pace_sync_display) cfg_.pace_vrr = false;',
      '                if (cfg_.pace_sync_display) cfg_.pace_vrr = cfg_.pace_motion = false;')
+edit('app/main.cpp','            ImGui::Render();', """#ifdef SDL_PLATFORM_IOS
+            if (cfg.show_fps && game && !in_launcher && !motion_background) app::ios_draw_fps_counter();
+#endif
+            ImGui::Render();""")
 edit('app/main.cpp','cfg.draw_mode == 0 && pacer.pacing()', 'cfg.draw_mode == 0 && !cfg.pace_vrr && !cfg.pace_sync_display && pacer.pacing()')
 # Label the submission before SDL registers the presentation callback.
 edit('app/main.cpp','        SDL_SubmitGPUCommandBuffer(cmd);','''#ifdef SDL_PLATFORM_IOS
@@ -174,5 +183,7 @@ edit('platform/mobile/ios/ios_pacing.mm','- (void)recordTime:(double)time genera
 edit('platform/mobile/ios/ios_pacing.mm','- (void)recordTime:(double)time generation:(long long)generation {',
      '- (void)recordTime:(double)time generation:(long long)generation picture:(long long)picture source:(long long)source fraction:(double)fraction metadata:(long long)metadata {')
 edit('platform/mobile/ios/ios_pacing.mm','        self.previous = time;', '''        self.previous = time;
+        if (picture > 0)
+            fps.record(time, (metadata & (1LL << 34)) != 0, fraction >= 0);
         if (picture > 0 && captureMotion && !motionRows.push({generation, picture, source, metadata, time, fraction}))
             ++motionDropped;''')

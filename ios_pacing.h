@@ -6,5 +6,6 @@ namespace app {
 void ios_pacing_update(SDL_Window *window, int mode, bool playing);
 void ios_pacing_wait();
 std::string ios_pacing_status();
+void ios_draw_fps_counter();
 void ios_pacing_close();
 }

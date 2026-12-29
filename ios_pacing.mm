@@ -2,6 +2,8 @@
 #import <QuartzCore/QuartzCore.h>
 #include "ios_pacing.h"
 #include "app/pacing.h"
+#include "app/fps_counter.hpp"
+#include <imgui.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -27,6 +29,7 @@ struct MotionRows {
 @interface DaytonaPacingProbe : NSObject {
 @public
     MotionRows motionRows;
+    app::FpsCounter fps;
     unsigned long long motionDropped;
     bool captureMotion;
 }
@@ -105,6 +108,7 @@ double requested = 0;
 void resetProbe() {
     @synchronized(probe) {
         probe.generation++;
+        probe->fps={};
         probe.samples = 0;
         probe.previous = probe.sum = probe.maximum = 0;
         probe.minimum = 1;
@@ -204,6 +208,32 @@ std::string ios_pacing_status() {
         requested, callback > 0 ? 1 / callback : 0, mean > 0 ? 1 / mean : 0, (unsigned long long)samples,
         nativeFallback ? "Minimum-duration request fell below target; using arcade clock fallback." : "iOS chooses actual refresh.");
     return text;
+}
+void ios_draw_fps_counter() {
+    if (!probe) return;
+    FpsCounter::Rates rates;
+    @synchronized(probe) {
+        if (CACurrentMediaTime()-probe->fps.last <= .5) rates=probe->fps.rates;
+    }
+    char values[128];
+    if (rates.presented>0)
+        std::snprintf(values,sizeof values,"Output %.1f FPS  |  New %.1f  |  Blended %.1f",
+                      rates.presented,rates.fresh,rates.blended);
+    else std::snprintf(values,sizeof values,"FPS: waiting for presentation samples");
+
+    // Place above gameplay controls, within the landscape safe area.
+    UIEdgeInsets inset=UIEdgeInsetsZero;
+    if (activeWindow) {
+        UIWindow *native=(__bridge UIWindow *)SDL_GetPointerProperty(
+            SDL_GetWindowProperties(activeWindow),SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER,nullptr);
+        if (native) inset=native.safeAreaInsets;
+    }
+    const auto *vp=ImGui::GetMainViewport();
+    const auto size=ImGui::CalcTextSize(values);
+    const ImVec2 p(vp->Pos.x+float(inset.left)+10, vp->Pos.y+float(inset.top)+8);
+    auto *draw=ImGui::GetForegroundDrawList();
+    draw->AddRectFilled(p,ImVec2(p.x+size.x+16,p.y+size.y+10),IM_COL32(0,0,0,198),5);
+    draw->AddText(ImVec2(p.x+8,p.y+5),IM_COL32(255,255,255,255),values);
 }
 void ios_pacing_close() {
     [displayLink invalidate];
