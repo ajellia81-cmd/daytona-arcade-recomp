@@ -31,18 +31,19 @@ class ArcadeMotion {
     bool valid_ = false;
 public:
     enum Status : unsigned { Off, FilteredScene, NoCapture, Warmup, TickGap, RasterChange,
-        TooFewMatches, NoCameraConsensus, CameraJump, RotationCut, Ready, InvalidPhase };
+        TooFewMatches, NoCameraConsensus, CameraJump, RotationCut, Ready, InvalidPhase, PartialLocal };
 private:
     Status status_ = Warmup;
-    unsigned objects_ = 0, matches_ = 0, audit_ = 0;
+    Status ready_status_ = Ready;
+    unsigned objects_ = 0, matches_ = 0;
 public:
     void clear(Status why=Off) {
         current_.reset(); start_.clear(); work_.clear(); valid_=false;
-        status_=why; objects_=matches_=audit_=0;
+        status_=why; objects_=matches_=0;
     }
     uint64_t diagnostic() const {
-        return unsigned(status_) | (uint64_t(std::min(objects_,255u)) << 4)
-            | (uint64_t(std::min(matches_,255u)) << 12) | (uint64_t(audit_ & 15u) << 20);
+        return unsigned(status_) | (uint64_t(std::min(objects_,1023u)) << 4)
+            | (uint64_t(std::min(matches_,1023u)) << 14);
     }
     void push(uint64_t frame, std::unique_ptr<S> next) {
         valid_=false;
@@ -96,45 +97,59 @@ public:
             if(!camera && n>=8 && n*4>=next->objects.size()*3)
                 camera=motion::camera_shift(a,b,.35f);
             if(n<3 || n<next->objects.size()/2) status_=TooFewMatches;
-            else if(!camera) status_=NoCameraConsensus;
-            else if(!std::all_of(camera->begin(),camera->end(),[](float v){return std::abs(v)<=8.f;}))
-                status_=CameraJump;
-            else status_=Ready;
-            valid_=status_==Ready;
-            if(valid_) {
-                // Reject a large camera rotation before rendering any interpolated object.
-                unsigned stable=0;
+            else {
+                // A turn can give distant objects different apparent
+                // translations even when the scene remains continuous.
+                // Keep the cut check, then use a tighter per-object limit
+                // if those translations do not agree.
+                unsigned stable=0, local=0;
                 for(size_t i=0;i<a.objects.size();++i) {
-                    bool ok=true;
-                    for(unsigned j=0;j<9;++j)
-                        ok &= std::abs(a.objects[i].matrix[j]-b.objects[i].matrix[j]) <= .25f;
-                    stable+=ok;
-                }
-                valid_=stable>n/2;
-                if(!valid_) status_=RotationCut;
-            }
-            if(valid_) for(size_t i=0;i<start_.size();++i) {
-                const auto& dst=next->objects[i].matrix;
-                for(unsigned j=9;j<12;++j)
-                    if(std::abs(dst[j]-start_[i].matrix[j]-(*camera)[j-9])>8.f) {
-                        start_[i].matrix=dst; break;
+                    const auto& old=a.objects[i].matrix;
+                    const auto& now=b.objects[i].matrix;
+                    bool rotation_ok=true, local_ok=true;
+                    for(unsigned j=0;j<9;++j) {
+                        const float delta=std::abs(old[j]-now[j]);
+                        rotation_ok &= delta<=.25f;
+                        local_ok &= delta<=.08f;
                     }
+                    for(unsigned j=9;j<12;++j) local_ok &= std::abs(old[j]-now[j])<=8.f;
+                    stable+=rotation_ok;
+                    local+=local_ok;
+                }
+                if(stable<=n/2) status_=RotationCut;
+                else if(camera && !std::all_of(camera->begin(),camera->end(),[](float v){return std::abs(v)<=8.f;}))
+                    status_=CameraJump;
+                else if(!camera && local<=n/2) status_=NoCameraConsensus;
+                else {
+                    bool moving=false;
+                    for(size_t i=0;i<start_.size();++i) {
+                        auto& src=start_[i].matrix;
+                        const auto& dst=next->objects[i].matrix;
+                        const float rotation_limit=camera ? .25f : .08f;
+                        bool safe=motion::finite(src) && motion::finite(dst);
+                        for(unsigned j=0;j<9;++j) safe &= std::abs(dst[j]-src[j])<=rotation_limit;
+                        for(unsigned j=9;j<12;++j)
+                            safe &= std::abs(dst[j]-src[j]-(camera ? (*camera)[j-9] : 0.f))<=8.f;
+                        if(!safe) src=dst;
+                        else moving |= src!=dst;
+                    }
+                    valid_=moving;
+                    ready_status_=camera ? Ready : PartialLocal;
+                    status_=valid_ ? ready_status_ : NoCameraConsensus;
+                }
             }
         }
         current_=std::move(next);
         frame_=frame;
     }
-    std::optional<std::vector<rt::GeoPoly>> picture(const rt::Geo& geo,float t,int native_hud_z=-1) {
-        audit_=0;
+    std::optional<std::vector<rt::GeoPoly>> picture(const rt::Geo& geo,float t) {
         if(!valid_) return {};
         if(!std::isfinite(t) || t<0 || t>=1) { status_=InvalidPhase; return {}; }
-        status_=Ready;
+        status_=ready_status_;
         work_=current_->objects;
         for(size_t i=0;i<work_.size();++i)
             work_[i].matrix=motion::interpolate(start_[i].matrix,work_[i].matrix,t);
-        auto polys=geo.replay_motion(*current_,work_,&audit_,native_hud_z);
-        if (audit_ & rt::Geo::GeometryFallback) return {};
-        return polys;
+        return geo.replay_motion(*current_,work_);
     }
 };
 }

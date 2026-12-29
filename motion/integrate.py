@@ -16,24 +16,7 @@ edit('runtime/video.h','    const std::vector<GeoPoly> &gpu_polys() const;', '''
     const std::vector<GeoPoly> &render_polys() const { return render_polys_ ? *render_polys_ : gpu_polys(); }''')
 edit('runtime/video.h','    const std::vector<GeoPoly> *gpu_polys_ = nullptr;',
      '    const std::vector<GeoPoly> *gpu_polys_ = nullptr;\n    const std::vector<GeoPoly> *render_polys_ = nullptr;')
-renderer='app/gpu/gpu_renderer.cpp'
-edit(renderer,'    const std::vector<rt::GeoPoly> &polys = video.gpu_polys();','''    const auto &native_polys = video.gpu_polys();
-    const auto &candidate_polys = video.render_polys();
-    const auto &polys = candidate_polys.size() == native_polys.size() ? candidate_polys : native_polys;''')
-edit(renderer,'        const rt::GeoPoly &poly = polys[i];', '''        const rt::GeoPoly &native_poly = native_polys[i];''')
-edit(renderer,'''        if (poly.window > windows || poly.num_vertices < 3) continue;
-        const int renderer = (poly.texheader[0] >> 13) & 3;''','''        if (native_poly.window > windows || native_poly.num_vertices < 3) continue;
-        const int renderer = (native_poly.texheader[0] >> 13) & 3;''')
-edit(renderer,'''        if (hud_dx && poly.z == hud_z) {''','''        const bool hud_candidate = hud_dx && native_poly.z == hud_z;
-        if (hud_candidate) {
-            const auto &poly = native_poly;''')
-edit(renderer,'        // clip rectangle (Raster::render_one)', '''        // Keep both classification and geometry on the native tick for HUD.
-        const auto &poly = hud_candidate ? native_poly : polys[i];
-        // clip rectangle (Raster::render_one)''')
-edit(renderer,'    const bool all_tiles = video.instance() != tile_instance_ || tile_generation < tile_generation_;','''    const bool new_scene = video.instance() != tile_instance_;
-    const bool all_tiles = new_scene || tile_generation < tile_generation_;
-    if (new_scene) texram_generation_ = ~0ull;''')
-edit(renderer,'        tex_changed = mem.tex_generation != texram_generation_;','''        tex_changed = new_scene || mem.tex_generation != texram_generation_;''')
+edit('app/gpu/gpu_renderer.cpp','video.gpu_polys()','video.render_polys()')
 edit('app/pacing.h','    int frames(uint64_t now_ns);','''    int frames(uint64_t now_ns);
     // Render-only phase of the last arcade-clock step. Never feeds simulation.
     double clock_fraction() const { return pending_ * pacing_.game_hz / 1e9; }''')
@@ -73,11 +56,7 @@ edit('app/main.cpp','                game->run_frame(inputs);','''              
 #endif''')
 edit('app/main.cpp','        if (new_frame && hardware) {','''#ifdef SDL_PLATFORM_IOS
         std::optional<std::vector<rt::GeoPoly>> motion_polys;
-        if (motion_on) {
-            const auto &video=game->board().video();
-            const int hud_z=video.gpu_hud_shift() ? video.raster().hud_z() : -1;
-            motion_polys=motion.picture(game->board().motion_geo(),float(pacer.clock_fraction()),hud_z);
-        }
+        if (motion_on) motion_polys=motion.picture(game->board().motion_geo(),float(pacer.clock_fraction()));
         struct RestorePolys {
             rt::Video *video=nullptr;
             ~RestorePolys() { if(video) video->set_render_polys(nullptr); }
@@ -131,7 +110,7 @@ edit('app/launcher.cpp','            if (ImGui::Checkbox("VRR pacing (iOS native
                 if (cfg_.pace_motion) cfg_.pace_vrr = cfg_.pace_sync_display = false;
                 cfg_.save();
             }
-            ImGui::TextWrapped("Interpolates the 3D scene at the display cadence when above 65 Hz. Game remains at arcade speed.");
+            ImGui::TextWrapped("Targets the display cadence above 65 Hz. Camera cuts and scenes without a safe match use the original frame. Game remains at arcade speed.");
             if (ImGui::Checkbox("Show FPS counter", &cfg_.show_fps)) cfg_.save();
             ImGui::TextWrapped("Output counts display presentations. New counts newly drawn game frames. Blended counts new frames using motion interpolation.");
             ImGui::TextWrapped("Frame diagnostics: play briefly with interpolation off and on, then export daytona-motion.csv from Files > On My iPhone > Daytona USA. The CSV measures actual Metal presentations, new pictures, and interpolation separately.");

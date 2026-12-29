@@ -22,7 +22,7 @@ int main(){
     const auto state=[&] { return m.diagnostic() & 15; };
     m.push(1,snapshot(0)); assert(state()==M::Warmup);
     m.push(2,snapshot(2,0x4000)); assert(state()==M::Ready && m.picture(*geo,.5));
-    assert(((m.diagnostic() >> 12) & 255)==4);
+    assert(((m.diagnostic() >> 14) & 1023)==4);
     assert(!m.picture(*geo,1) && state()==M::InvalidPhase);
     m.push(3,snapshot(30)); assert(state()==M::CameraJump && !m.picture(*geo,.5));
     auto mismatch=snapshot(31,0x4000);
@@ -53,5 +53,23 @@ int main(){
     for(unsigned i=0;i<9;++i) wide_b->objects[i].matrix[9]=2.f+(int(i)-4)*.07f;
     m.push(1,std::move(wide_a));m.push(2,std::move(wide_b));
     assert(state()==M::Ready);
+    m.clear();
+    auto turn=snapshot(0), continued=snapshot(0);
+    for(unsigned i=0;i<4;++i) continued->objects[i].matrix[9]=1.f+i*.45f;
+    m.push(1,std::move(turn)); m.push(2,std::move(continued));
+    assert(state()==M::PartialLocal && m.picture(*geo,.3) && state()==M::PartialLocal);
+    m.clear();
+    auto jump=snapshot(0), after_jump=snapshot(0);
+    for(unsigned i=0;i<4;++i) after_jump->objects[i].matrix[9]=20.f+i*.45f;
+    m.push(1,std::move(jump)); m.push(2,std::move(after_jump));
+    assert(state()==M::NoCameraConsensus && !m.picture(*geo,.3));
+    m.clear();
+    auto rotate=snapshot(1);
+    for(auto& o:rotate->objects) o.matrix[0]=.5f;
+    m.push(1,snapshot(0)); m.push(2,std::move(rotate));
+    assert(state()==M::RotationCut && !m.picture(*geo,.3));
+    m.clear();
+    m.push(1,snapshot(0)); m.push(2,snapshot(0));
+    assert(!m.picture(*geo,.3)); // no falsely counted interpolated redraw
     std::puts("Pairing: continuity, cut, skipped tick, reset, relocation and status passed");
 }
